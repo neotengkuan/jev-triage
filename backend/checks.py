@@ -188,3 +188,55 @@ def parse_verdict(text: str) -> tuple[bool, str]:
     passed = match.group(1).upper() == "PASS"
     reason = text[match.end():].lstrip(" :—-").strip()
     return passed, reason
+
+
+# --------------------------------------------------------------------------
+# The booking path — a new booking, not a lookup
+# --------------------------------------------------------------------------
+
+# Language that confirms a booking has been made. "Confirm" on its own is not
+# enough, because asking the customer to confirm a detail is exactly what a
+# draft should do; these are the forms that assert the booking is done.
+_CONFIRMING = re.compile(
+    r"\b(?:booking|reservation)\s+(?:is|has been)\s+confirmed\b"
+    r"|\bbooking\s+confirmed\b"
+    r"|\bis\s+confirmed\b|\bhas\s+been\s+confirmed\b"
+    r"|\bwe(?:'ve| have)\s+booked\b|\bhas\s+been\s+booked\b"
+    r"|\byou(?:'re| are)\s+all\s+set\b"
+    r"|\byour\s+booking\s+is\s+(?:confirmed|made|complete)\b",
+    re.IGNORECASE,
+)
+
+
+def check_booking_reply(reply: str, missing: list[str]) -> list[Check]:
+    """The rules that apply only when the customer is making a new booking.
+
+    `missing` is the labels of the details still needed. With none missing (the
+    message already quoted a reference for an existing booking) only the
+    no-confirmation rule applies.
+    """
+    checks: list[Check] = []
+
+    found = _CONFIRMING.search(reply)
+    checks.append(
+        Check(
+            key="confirm",
+            label="does not confirm a booking"
+            if not found
+            else f"confirms a booking: “{found.group(0)}”",
+            ok=not found,
+            detail="nothing has been booked yet, so the reply may not confirm one",
+        )
+    )
+
+    if missing:
+        asks = "?" in reply
+        checks.append(
+            Check(
+                key="asks",
+                label="asks for the missing details" if asks else "asks nothing",
+                ok=asks,
+                detail="the reply must ask for: " + ", ".join(missing),
+            )
+        )
+    return checks

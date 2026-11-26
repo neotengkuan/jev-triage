@@ -77,9 +77,22 @@ stdin, same as `crew.py`), with pure logic split out so it is testable:
 - **The clerk's facts come from the tool, not the agent's prose.** `clerk_tool()`
   records exactly what the lookup returned; the writer and the code checks use that
   string. A model restating the facts in its own words cannot add a detail.
-- **The code checks win.** `checks.check_reply()` re-runs every rule on every draft.
-  A round passes only when the checker agent says PASS **and** the code agrees, so
-  a checker that rubber-stamps a bad draft does not get a reply shipped.
+- **`booking` never looks a booking up.** A `booking` message is a *new* booking, so
+  `assess_booking()` reads the message and reports which of name, contact, date,
+  pickup time, pickup address, drop-off address and passengers are present or
+  missing; the writer asks only for the missing ones. If the message quotes an
+  existing reference, the reply must say that booking already exists and ask whether
+  to change it or start a new one. Every *other* intent uses the clerk lookup.
+  The assessment is a deliberately generous heuristic: asking for a detail the
+  customer already gave is visible and harmless, missing one is not. Watch the
+  place patterns — inside an `re.IGNORECASE` regex a bare `[A-Z]` matches any
+  letter, which once read "to book a car" as a drop-off; `(?-i:...)` guards it.
+- **The code checks win.** `checks.check_reply()` re-runs every rule on every draft;
+  on the booking path `checks.check_booking_reply()` adds `confirm` (the reply may
+  not assert a booking is made — asking the customer to confirm a detail is fine)
+  and, when details are missing, `asks` (the reply must ask). A round passes only
+  when the checker agent says PASS **and** the code agrees, so a checker that
+  rubber-stamps a bad draft does not get a reply shipped.
   `parse_verdict()` treats an unreadable verdict as FAIL.
 - **Per-task answers** come from `Task.output`, with an event-listener fallback
   (`_captured_outputs`) for when it is unset. One fresh `Crew` per round: hand-built

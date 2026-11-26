@@ -10,9 +10,10 @@ description: >
   for any phone number or price the booking does not contain. Crew runs a two-agent
   CrewAI crew (a writer, then a checker) on a message and streams the crew's verbose
   output as it works. Triage Crew runs a four-stage crew on a customer message — Jev
-  routes the intent, a booking clerk looks the booking up in a made-up bookings file,
-  a writer drafts a reply of at most 80 words, and a checker passes it or sends it back
-  for up to three rounds — and streams the trace with each round numbered. Below 0.8
+  routes the intent, a booking clerk looks an existing booking up in a made-up bookings
+  file or, for a new-booking message, reports which details are present and which are
+  missing, a writer drafts a reply of at most 80 words, and a checker passes it or sends
+  it back for up to three rounds — and streams the trace with each round numbered. Below 0.8
   Jev confidence the crew stops and staff decide. The crews only draft: nothing is
   sent, booked or refunded. It stores nothing.
 # Skill/plugin version this app was last deployed with — stamped by

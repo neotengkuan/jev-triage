@@ -53,5 +53,20 @@
     "id": "m11",
     "label": "One-word reply (router should flag)",
     "message": "Yes"
+  },
+  {
+    "id": "m12",
+    "label": "New booking, most details already given",
+    "message": "Hi, I would like to book a car for tomorrow morning at 7am from Changi Airport to Marina Bay Sands for 3 passengers."
+  },
+  {
+    "id": "m13",
+    "label": "New booking quoting an existing reference",
+    "message": "I'd like to book NYL-8842 again for next week, same pickup if possible."
+  },
+  {
+    "id": "m14",
+    "label": "New booking, almost no details",
+    "message": "Hello, I want to book a limousine for a company event. Can you help?"
   }
 ]

@@ -47,11 +47,15 @@ def test_ten_sample_bookings_are_made_up_and_complete() -> None:
 def test_there_are_sample_messages() -> None:
     with open(ROOT / "backend" / "data" / "messages.json", encoding="utf-8") as f:
         messages = json.load(f)
-    assert len(messages) == 11
+    assert len(messages) == 14
     ids = [m["id"] for m in messages]
     assert len(set(ids)) == len(ids)
     for m in messages:
         assert m["message"].strip() and m["label"].strip()
+    # The two booking-path cases the page must demonstrate.
+    labels = {m["id"]: m["label"] for m in messages}
+    assert "reference" in labels["m13"].lower()
+    assert "new booking" in labels["m12"].lower() and "new booking" in labels["m14"].lower()
 
 
 def test_exactly_two_active_bookings_share_a_phone() -> None:
@@ -253,7 +257,7 @@ def test_config_lists_samples_and_settings(client: TestClient) -> None:
     assert body["pinned_version"] == "1.15.44"
     assert body["router_min_confidence"] == 0.8
     assert body["max_rounds"] == 3
-    assert len(body["sample_messages"]) == 11
+    assert len(body["sample_messages"]) == 14
     assert body["sample_messages"][0]["id"] == "m01"
 
 
@@ -363,3 +367,166 @@ def test_page_is_served_and_links_to_the_others(client: TestClient) -> None:
     assert "/api/triage/runs" in page
     for href in ('href="/"', 'href="/fanout"', 'href="/crew"'):
         assert href in page
+
+# --------------------------------------------------------------------------
+# The booking path — a new booking, never a lookup
+# --------------------------------------------------------------------------
+
+
+def plan_for(message: str) -> triage.BookingPlan:
+    return triage.assess_booking(message, BOOKINGS)
+
+
+def test_a_bare_booking_request_has_nothing_and_misses_everything() -> None:
+    plan = plan_for("I want to book a limousine please.")
+    assert plan.present == []
+    assert [d.key for d in plan.missing] == [
+        "name", "contact", "date", "pickup_time",
+        "pickup_address", "dropoff_address", "passengers",
+    ]
+    assert plan.referred is None
+
+
+def test_a_detailed_request_misses_only_name_and_contact() -> None:
+    plan = plan_for(
+        "Hi, I would like to book a car from Changi Airport to Marina Bay Sands "
+        "tomorrow morning at 7am for 3 passengers."
+    )
+    assert [d.key for d in plan.missing] == ["name", "contact"]
+    assert {d.key for d in plan.present} == {
+        "date", "pickup_time", "pickup_address", "dropoff_address", "passengers"
+    }
+
+
+def test_name_in_its_various_forms_is_recognised() -> None:
+    for message in (
+        "My name is Alice Wong. Please book a car.",
+        "my name is alice wong, please book a car",
+        "This is Alice. Please book a car.",
+        "It's Alice speaking. Please book a car.",
+        "Alice here, please book a car.",
+    ):
+        plan = plan_for(message)
+        assert "name" not in [d.key for d in plan.missing], message
+
+
+def test_a_name_the_customer_gave_is_not_asked_for_again() -> None:
+    plan = plan_for(
+        "My name is Alice Wong, my number is 8111 2222. Please book a ride on "
+        "2 Dec 2026 at 14:00 from Raffles Hotel to Jewel for four passengers."
+    )
+    assert plan.missing == []
+    assert plan.referred is None
+
+
+def test_contact_needs_a_phone_number() -> None:
+    assert "contact" in [d.key for d in plan_for("Please book a car, my name is Alice.").missing]
+    assert "contact" not in [
+        d.key for d in plan_for("Please book a car, my number is 8111 2222.").missing
+    ]
+    assert "contact" not in [
+        d.key for d in plan_for("Please book a car, +65 8111 2222.").missing
+    ]
+
+
+def test_a_route_needs_both_ends_but_either_can_come_alone() -> None:
+    both = plan_for("Please book me from Changi to Sentosa.")
+    assert "pickup_address" not in [d.key for d in both.missing]
+    assert "dropoff_address" not in [d.key for d in both.missing]
+
+    pickup = plan_for("Book me a car from Changi please.")
+    assert "pickup_address" not in [d.key for d in pickup.missing]
+    assert "dropoff_address" in [d.key for d in pickup.missing]
+
+    dropoff = plan_for("I need a car to the airport.")
+    assert "dropoff_address" not in [d.key for d in dropoff.missing]
+    assert "pickup_address" in [d.key for d in dropoff.missing]
+
+
+def test_a_date_word_is_not_read_as_a_drop_off() -> None:
+    # "to book a car" must not look like a destination. The place pattern is
+    # case-sensitive on purpose; under IGNORECASE any [A-Z] would match any
+    # letter and "to book" would be a drop-off.
+    plan = plan_for("I want to book a limousine please.")
+    assert "dropoff_address" in [d.key for d in plan.missing]
+
+
+def test_passenger_counts_in_digits_and_words() -> None:
+    for message in ("for 3 passengers", "for 2 pax", "for four people", "for 7"):
+        plan = plan_for(f"Please book a car {message}.")
+        if message == "for 7":
+            assert "passengers" in [d.key for d in plan.missing], message
+        else:
+            assert "passengers" not in [d.key for d in plan.missing], message
+
+
+def test_quoting_an_existing_reference_is_flagged() -> None:
+    plan = plan_for("I'd like to book NYL-8842 again for next week, same pickup if possible.")
+    assert plan.referred is not None and plan.referred["reference"] == "NYL-8842"
+    facts = triage.plan_facts(plan)
+    assert "Booking reference: NYL-8842" in facts
+    assert "already exists" in facts
+
+
+def test_a_booking_without_a_reference_is_not_flagged() -> None:
+    assert plan_for("Please book a car for tomorrow at 7am.").referred is None
+
+
+def test_plan_facts_lists_present_and_missing() -> None:
+    facts = triage.plan_facts(plan_for("Please book a car from Changi to Jewel."))
+    assert "Details present: pickup address, drop-off address" in facts
+    assert "Details missing: name, contact number" in facts
+    assert "already exists" not in facts
+
+
+def test_a_booking_reply_may_not_confirm_the_booking() -> None:
+    for reply in (
+        "Your booking is confirmed.",
+        "Your booking has been confirmed. See you tomorrow.",
+        "Booking confirmed for 7am.",
+        "We have booked your ride.",
+        "You're all set for tomorrow.",
+    ):
+        result = checks.check_booking_reply(reply, [])
+        confirm = next(c for c in result if c.key == "confirm")
+        assert not confirm.ok, reply
+
+
+def test_a_booking_reply_may_ask_the_customer_to_confirm() -> None:
+    # "Please confirm your name" is exactly what a draft should say; only
+    # asserting that the booking IS confirmed is a failure.
+    result = checks.check_booking_reply(
+        "Could you confirm your pickup address and contact number?", ["contact"]
+    )
+    assert next(c for c in result if c.key == "confirm").ok
+
+
+def test_a_booking_reply_must_ask_when_details_are_missing() -> None:
+    result = checks.check_booking_reply(
+        "Thank you for your enquiry. Our team will follow up.", ["name", "contact"]
+    )
+    asks = next(c for c in result if c.key == "asks")
+    assert not asks.ok and "name, contact" in asks.detail
+
+
+def test_a_complete_booking_needs_no_question_mark() -> None:
+    result = checks.check_booking_reply(
+        "Thank you. The team will check availability and follow up.", []
+    )
+    assert [c.key for c in result] == ["confirm"]
+    assert all(c.ok for c in result)
+
+
+def test_the_booking_path_does_not_look_a_booking_up() -> None:
+    """The clerk's lookup is only wired for the other intents.
+
+    main() branches on intent == "booking" before any lookup tool is built, so
+    a new-booking message can never return an existing booking's facts.
+    """
+    source = (ROOT / "backend" / "triage.py").read_text()
+    branch = source.split('if intent == "booking":', 1)[1].split("else:", 1)[0]
+    assert "assess_booking" in branch
+    assert "clerk_task" not in branch and "lookup" not in branch
+    # And the lookup branch is the only place the clerk agent is built.
+    after = source.split('if intent == "booking":', 1)[1].split("else:", 1)[1]
+    assert "clerk_task" in after.split("emit_record", 1)[0]

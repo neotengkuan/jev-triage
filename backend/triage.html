@@ -276,6 +276,15 @@
     } else if (kind === "agent") {
       addEvent("clerk", "Booking clerk", evt.status +
         (evt.found === true ? " · booking found" : evt.found === false ? " · no booking found" : ""));
+    } else if (kind === "clerk") {
+      // A "booking" message: no lookup. The clerk read the message instead and
+      // reported which details the customer already gave and which are missing.
+      const present = (evt.present || []).join(", ") || "none";
+      const missing = (evt.missing || []).join(", ") || "none";
+      addEvent("clerk", "Booking clerk · new booking",
+        "present: " + present + "\n" + "missing: " + missing +
+        (evt.referred ? "\nquotes existing reference: " + evt.referred +
+                        " — the reply must say it already exists" : ""));
     } else if (kind === "tool") {
       addEvent("clerk", "Tool", "lookup_booking(" + JSON.stringify(evt.query) + ") → " +
         (evt.found ? "booking found" : "no booking found"), { mono: true });
@@ -299,7 +308,7 @@
 
   function renderRecord(rec) {
     if (rec.phase === "clerk") {
-      addEvent("clerk", "Facts", rec.facts, { mono: true });
+      addEvent("clerk", rec.booking ? "Assessment" : "Facts", rec.facts, { mono: true });
       return;
     }
     if (rec.phase === "round") {

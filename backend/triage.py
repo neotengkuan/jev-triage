@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 
 # Before crewai is imported: otherwise every verbose run traces to
@@ -48,6 +49,7 @@ from crewai.tools import tool  # noqa: E402
 
 import checks  # noqa: E402
 from fanout import llm_settings  # noqa: E402
+from dataclasses import dataclass  # noqa: E402
 
 PINNED_CREWAI = "1.15.44"
 
@@ -135,6 +137,196 @@ def booking_facts(booking: dict | None) -> str:
         value = booking.get(key)
         if value:
             lines.append(f"{label}: {value}")
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------
+# The booking path — a NEW booking, so the clerk must not look one up.
+# --------------------------------------------------------------------------
+#
+# A "booking" message is someone asking to book a ride they do not have yet.
+# Looking up an existing booking for it would be answering a different question.
+# Instead the clerk reads the message and reports which of the details are
+# present and which are missing; the writer asks only for the missing ones.
+#
+# The exception the spec calls out: a "booking" message that quotes an existing
+# reference is not a new booking at all — that booking already exists, and the
+# reply says so and asks whether to change it or start a new one.
+
+# (key, the label shown to the customer). The order is the order asked in.
+BOOKING_DETAILS: tuple[tuple[str, str], ...] = (
+    ("name", "name"),
+    ("contact", "contact number"),
+    ("date", "travel date"),
+    ("pickup_time", "pickup time"),
+    ("pickup_address", "pickup address"),
+    ("dropoff_address", "drop-off address"),
+    ("passengers", "number of passengers"),
+)
+
+_ROUTE_HINT = re.compile(
+    r"\bfrom\s+(?P<a>[^,.;!?]+?)\s+to\s+(?P<b>[^,.;!?]+)",
+    re.IGNORECASE,
+)
+
+# A place as people write it: a capitalised name, or one of the places this
+# operator actually drives to. `(?-i:...)` is needed inside the case-insensitive
+# patterns below — under re.IGNORECASE a bare [A-Z] matches any letter, which
+# would read "to book a car" as a drop-off.
+_PLACE_WORD = (
+    r"(?-i:[A-Z][a-z]+(?:[ -][A-Z]?[a-z]+)*)"
+    r"|(?:the\s+airport|airport|changi|jewel|sentosa|orchard|raffles|"
+    r"marina\s+bay\s+sands|fullerton|shangri-la|novotel|hotel|terminal\s+\d|"
+    r"cbd|downtown\s+core)"
+)
+# The route is delimited by a word, so a greedy multi-word place stops at the
+# first " to ". Requiring the connector first is what keeps it honest.
+_PICKUP_ONLY = re.compile(
+    rf"\b(?:from|pick\s*-?\s*up\s+at|pickup\s+at|"
+    rf"collect(?:ed)?\s+(?:me\s+)?(?:from|at)|pick\s+me\s+up\s+(?:from|at))\s+"
+    rf"(?P<a>{_PLACE_WORD})",
+    re.IGNORECASE,
+)
+_DROPOFF_ONLY = re.compile(
+    rf"\b(?:to|drop\s*-?\s*off\s+at|dropoff\s+at|going\s+to|heading\s+to)\s+"
+    rf"(?P<b>{_PLACE_WORD})",
+    re.IGNORECASE,
+)
+
+_PASSENGER_WORDS = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+}
+_PASSENGERS = re.compile(
+    r"\b(?:for\s+)?(\d{1,2})\s*(?:passengers?|people|persons?|pax|adults?)\b"
+    r"|\b(one|two|three|four|five|six|seven|eight|nine|ten)\s*(?:passengers?|people|persons?|adults?)\b",
+    re.IGNORECASE,
+)
+
+_PICKUP_TIME = re.compile(
+    r"\b(?:at\s+)?(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm)?\b",
+    re.IGNORECASE,
+)
+_DATE_WORDS = re.compile(
+    r"\b(?:today|tonight|tomorrow|this\s+(?:morning|afternoon|evening|week|weekend))"
+    r"|\b(?:mon|tue|wed|thu|fri|sat|sun)(?:day|sday|nesday|rsday|urday)?\b"
+    r"|\bnext\s+(?:week|weekend)\b"
+    r"|\b\d{1,2}(?:st|nd|rd|th)?\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)"
+    r"|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2}\b"
+    r"|\b\d{4}-\d{1,2}-\d{1,2}\b|\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b",
+    re.IGNORECASE,
+)
+_TIMED_DATE_WORDS = re.compile(
+    r"\b(?:today|tonight|tomorrow)\b|\bthis\s+(?:morning|afternoon|evening)\b"
+    r"|\b(?:mon|tue|wed|thu|fri|sat|sun)(?:day|sday|nesday|rsday|urday)?\b"
+    r"|\b\d{1,2}(?:st|nd|rd|th)?\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)",
+    re.IGNORECASE,
+)
+
+_CONTACT = re.compile(r"\+\d[\d\s()-]{6,}\d|\b[689]\d{3}\s?\d{4}\b")
+_CAR_TYPE = re.compile(
+    r"\b(?:alphard|vellfire|mercedes|s-class|e-class|bmw|mpv|saloon|sedan|"
+    r"seven-seater|7-seater|six-seater|6-seater|estate)\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class BookingDetail:
+    key: str
+    label: str
+    present: bool
+
+
+@dataclass(frozen=True)
+class BookingPlan:
+    """What the clerk found in a message that asks for a new booking.
+
+    `referred` is set when the message quotes a reference for a booking that
+    already exists — the one case where a "booking" message is not a new booking.
+    """
+
+    details: list[BookingDetail]
+    referred: dict | None
+
+    @property
+    def missing(self) -> list[BookingDetail]:
+        return [d for d in self.details if not d.present]
+
+    @property
+    def present(self) -> list[BookingDetail]:
+        return [d for d in self.details if d.present]
+
+
+def assess_booking(message: str, bookings: list[dict]) -> BookingPlan:
+    """Which details a new-booking message already has, and which it lacks."""
+    text = message or ""
+    found_ref = re_find_reference(text, bookings)
+
+    present: dict[str, bool] = {}
+
+    # Name: an explicit "my name is X" / "this is X", or a signature-style
+    # introduction. A reference's passenger name is not the sender's word.
+    present["name"] = name_in_message(text)
+
+    present["contact"] = bool(_CONTACT.search(text))
+
+    present["date"] = bool(_DATE_WORDS.search(text))
+    # A pickup time needs a clock time, or a date word that is already a moment
+    # ("tomorrow", "Friday morning"). "27 Nov 2026" with no time is a date only.
+    has_clock = re.search(r"\b\d{1,2}[:.]\d{2}\s*(?:am|pm)?\b", text, re.IGNORECASE) \
+        or re.search(r"\b\d{1,2}\s*(?:am|pm)\b", text, re.IGNORECASE)
+    present["pickup_time"] = bool(has_clock or _TIMED_DATE_WORDS.search(text))
+
+    # Pickup and drop-off: an explicit route ("from A to B"), or one of the two
+    # named on its own ("from Changi", "to the airport", "drop-off at Jewel").
+    route = _ROUTE_HINT.search(text)
+    if route:
+        present["pickup_address"] = True
+        present["dropoff_address"] = True
+    else:
+        present["pickup_address"] = bool(_PICKUP_ONLY.search(text))
+        present["dropoff_address"] = bool(_DROPOFF_ONLY.search(text))
+
+    present["passengers"] = bool(_PASSENGERS.search(text))
+
+    details = [
+        BookingDetail(key, label, present[key]) for key, label in BOOKING_DETAILS
+    ]
+    return BookingPlan(details=details, referred=found_ref)
+
+
+def name_in_message(text: str) -> bool:
+    """Whether the sender gave their name.
+
+    "My name is Alice Wong", "This is Alice", "It's Alice speaking", and the
+    signature form "Alice Wong here" all count. The first letter is matched in
+    either case: people type "my name is alice" as often as "My name is Alice".
+    """
+    if re.search(
+        r"\b(?:my\s+name\s+is|this\s+is|i\s+am|i'm|it'?s|it\s+is)\s+"
+        r"[A-Za-z][a-z]+(?:\s+[A-Za-z][a-z]+){0,2}\b",
+        text,
+        re.IGNORECASE,
+    ):
+        return True
+    # "Tan Wei Ming here" / "Priya speaking"
+    return bool(re.search(r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2}\s+(?:here|speaking)\b", text))
+
+
+def plan_facts(plan: BookingPlan) -> str:
+    """The clerk's answer for a new-booking message."""
+    lines = [
+        "Details present: " + (", ".join(d.label for d in plan.present) or "none"),
+        "Details missing: " + (", ".join(d.label for d in plan.missing) or "none"),
+    ]
+    if plan.referred is not None:
+        lines.append("")
+        lines.append(
+            "The message quotes an existing booking reference. "
+            "That booking already exists:"
+        )
+        lines.append(booking_facts(plan.referred))
     return "\n".join(lines)
 
 
@@ -275,8 +467,45 @@ def _rules_block() -> str:
     )
 
 
+def _booking_rules_block(plan: BookingPlan) -> str:
+    """The rules for a message that asks for a NEW booking."""
+    missing = [d.label for d in plan.missing]
+    rules = (
+        "Rules for a new booking:\n"
+        "- Nothing has been booked. Do not confirm a booking, do not say it is "
+        "done, and do not promise a refund.\n"
+    )
+    if plan.referred is not None:
+        rules += (
+            "- The message quotes a booking reference that already exists. Say "
+            "that booking already exists, and ask whether the customer wants to "
+            "change that booking or make a new one. Do not offer to book it "
+            "again, and do not confirm anything.\n"
+        )
+    if missing:
+        rules += (
+            "- Ask for the missing details below, and only those. Do not ask "
+            "again for anything listed as present.\n"
+            f"- Missing: {', '.join(missing)}.\n"
+            "- Make the reply read as a question or a short list of what you "
+            "still need.\n"
+        )
+    elif plan.referred is None:
+        rules += (
+            "- Every detail is present. Do not confirm the booking; say the team "
+            "will check availability and follow up.\n"
+        )
+    rules += (
+        "- You may repeat a detail the customer already gave, but do not invent "
+        "one.\n"
+        f"- At most {checks.MAX_REPLY_WORDS} words. Polite, Singapore English.\n"
+    )
+    return rules
+
+
 def writer_task(agent: Agent, message: str, intent: str, facts: str,
-                previous: str | None, feedback: str | None, round_no: int) -> Task:
+                previous: str | None, feedback: str | None, round_no: int,
+                plan: BookingPlan | None = None) -> Task:
     revision = ""
     if previous is not None:
         revision = (
@@ -284,13 +513,22 @@ def writer_task(agent: Agent, message: str, intent: str, facts: str,
             f"The checker's reason:\n{feedback or 'no reason given'}\n\n"
             "Write a new draft that fixes that. Do not repeat the mistake."
         )
+    if plan is not None:
+        detail_block = (
+            "The clerk read the message for the details a new booking needs. "
+            "This is its report, and it is the only account of the details you "
+            f"have:\n{facts}\n\n"
+        )
+        rules = _booking_rules_block(plan)
+    else:
+        detail_block = f"Booking facts (the only facts you may use):\n{facts}\n\n"
+        rules = _rules_block()
     return Task(
         description=(
             f"Objective: write the customer a reply (round {round_no}).\n\n"
             f"Customer message:\n{message}\n\n"
             f"What Jev decided this message is about: {intent}\n\n"
-            f"Booking facts (the only facts you may use):\n{facts}\n\n"
-            + _rules_block() + revision
+            + detail_block + rules + revision
         ),
         expected_output=(
             "The reply text only — no preamble, no notes, no quotation marks, "
@@ -300,19 +538,41 @@ def writer_task(agent: Agent, message: str, intent: str, facts: str,
     )
 
 
-def checker_task(agent: Agent, message: str, facts: str, draft_task: Task) -> Task:
+def checker_task(agent: Agent, message: str, facts: str, draft_task: Task,
+                 plan: BookingPlan | None = None) -> Task:
+    if plan is not None:
+        missing = [d.label for d in plan.missing]
+        extra = (
+            "- it confirms a booking or says a booking is made (nothing has "
+            "been booked yet);\n"
+        )
+        if plan.referred is not None:
+            extra += (
+                "- it does not say the quoted booking already exists and ask "
+                "whether to change that booking or make a new one;\n"
+            )
+        if missing:
+            extra += (
+                "- it does not ask for these missing details: "
+                f"{', '.join(missing)};\n"
+            )
+        else:
+            extra += "- it confirms the booking instead of saying the team will follow up;\n"
+    else:
+        extra = "- it confirms a booking or promises a refund.\n"
+
     return Task(
         description=(
             "Objective: check the drafted reply against the rules.\n\n"
             f"Original customer message:\n{message}\n\n"
-            f"Booking facts:\n{facts}\n\n"
+            f"The clerk's report:\n{facts}\n\n"
             "FAIL the draft if any of these is true:\n"
-            "- it contains a phone number that is not in the booking facts;\n"
-            "- it contains a price or amount that is not in the booking facts;\n"
-            "- it contains a date or time that is not in the booking facts;\n"
+            "- it contains a phone number that is not in the clerk's report;\n"
+            "- it contains a price or amount that is not in the clerk's report;\n"
+            "- it contains a date or time that is not in the clerk's report;\n"
             f"- it is longer than {checks.MAX_REPLY_WORDS} words;\n"
-            "- it confirms a booking or promises a refund.\n\n"
-            "Otherwise PASS."
+            + extra +
+            "\nOtherwise PASS."
         ),
         expected_output=(
             "The word PASS on its own if the draft is fine, or the word FAIL "
@@ -349,12 +609,13 @@ def _output_of(task: Task, captured: dict[int, str]) -> str:
 
 
 def run_round(llm, message: str, intent: str, facts: str, result_holder: dict,
-              round_no: int, previous: str | None, feedback: str | None) -> tuple[str, str]:
+              round_no: int, previous: str | None, feedback: str | None,
+              plan: BookingPlan | None = None) -> tuple[str, str]:
     """One writer + checker round. Returns (draft, checker_verdict_text)."""
     agents = build_agents(llm, result_holder)
     draft_task = writer_task(agents["writer"], message, intent, facts,
-                             previous, feedback, round_no)
-    check_task = checker_task(agents["checker"], message, facts, draft_task)
+                             previous, feedback, round_no, plan)
+    check_task = checker_task(agents["checker"], message, facts, draft_task, plan)
     crew = Crew(
         agents=[agents["writer"], agents["checker"]],
         tasks=[draft_task, check_task],
@@ -463,19 +724,36 @@ def main() -> int:
         })
         return 0
 
-    # 2. The clerk looks the booking up. Its tool records the exact facts.
+    # 2. A "booking" message is a NEW booking: the clerk must not look one up.
+    #    It reads the message instead and reports what is present and missing.
+    #    Every other intent looks the booking up as before.
     llm = build_llm(settings)
     holder: dict = {}
-    agents = build_agents(llm, holder)
-    lookup = clerk_task(agents["clerk"], message)
-    trace("agent", role="Booking clerk", status="started")
-    Crew(agents=[agents["clerk"]], tasks=[lookup], process=Process.sequential,
-         verbose=False).kickoff()
-    facts = holder.get("facts") or booking_facts(None)
-    trace("agent", role="Booking clerk", status="done",
-          found=facts != NO_BOOKING)
-    emit_record({"phase": "clerk", "facts": facts, "intent": intent,
-                 "confidence": round(confidence, 3)})
+    plan: BookingPlan | None = None
+    if intent == "booking":
+        plan = assess_booking(message, load_bookings())
+        facts = plan_facts(plan)
+        trace("clerk", intent="booking", present=[d.key for d in plan.present],
+              missing=[d.key for d in plan.missing],
+              referred=(plan.referred or {}).get("reference"))
+        emit_record({"phase": "clerk", "facts": facts, "intent": intent,
+                     "confidence": round(confidence, 3),
+                     "booking": {
+                         "present": [{"key": d.key, "label": d.label} for d in plan.present],
+                         "missing": [{"key": d.key, "label": d.label} for d in plan.missing],
+                         "referred": (plan.referred or {}).get("reference"),
+                     }})
+    else:
+        agents = build_agents(llm, holder)
+        lookup = clerk_task(agents["clerk"], message)
+        trace("agent", role="Booking clerk", status="started")
+        Crew(agents=[agents["clerk"]], tasks=[lookup], process=Process.sequential,
+             verbose=False).kickoff()
+        facts = holder.get("facts") or booking_facts(None)
+        trace("agent", role="Booking clerk", status="done",
+              found=facts != NO_BOOKING)
+        emit_record({"phase": "clerk", "facts": facts, "intent": intent,
+                     "confidence": round(confidence, 3)})
 
     # 3. Writer and checker, up to MAX_ROUNDS.
     rounds: list[dict] = []
@@ -485,9 +763,13 @@ def main() -> int:
     for round_no in range(1, MAX_ROUNDS + 1):
         trace("round", round=round_no, of=MAX_ROUNDS, status="started")
         draft, verdict = run_round(llm, message, intent, facts, holder,
-                                   round_no, previous, feedback)
+                                   round_no, previous, feedback, plan)
         model_passed, model_reason = checks.parse_verdict(verdict)
         code_checks = checks.check_reply(draft, facts)
+        if plan is not None:
+            code_checks += checks.check_booking_reply(
+                draft, [d.label for d in plan.missing]
+            )
         code_passed = all(c.ok for c in code_checks)
         passed = model_passed and code_passed
 
