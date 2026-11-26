@@ -245,7 +245,9 @@ def client(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "sk-test")
     monkeypatch.setenv("ANTHROPIC_MODEL", "test-model")
     monkeypatch.setenv("TYPESAFE_API_KEY", "jev-test")
-    main._triage_limiter = fanout.RateLimiter(limit=20, window_seconds=3600)
+    main._triage_limiter = fanout.RateLimiter(
+        limit=main.TRIAGE_RUNS_PER_HOUR, window_seconds=3600
+    )
     main._triage_busy = False
     yield TestClient(main.app)
     main._triage_busy = False
@@ -960,3 +962,49 @@ def test_fares_file_is_made_up_and_complete() -> None:
     for route, cars in table["fares"].items():
         for car, amount in cars.items():
             assert isinstance(amount, (int, float)) and amount > 0, (route, car)
+
+
+# --------------------------------------------------------------------------
+# The triage-crew run limit
+# --------------------------------------------------------------------------
+
+
+def test_triage_runs_per_hour_is_one_hundred() -> None:
+    assert main.TRIAGE_RUNS_PER_HOUR == 100
+
+
+def test_the_config_reports_the_triage_limit(client: TestClient) -> None:
+    body = client.get("/api/triage/config").json()
+    assert body["runs_per_hour"] == 100
+    assert body["runs_remaining"] == 100
+
+
+def test_the_triage_limit_is_not_the_other_pages_limit() -> None:
+    # Fan-out and Crew stay at 20; only the triage page was raised.
+    assert main._fanout_limiter.limit == 20
+    assert main._crew_limiter.limit == 20
+    assert main._triage_limiter.limit == 100
+
+
+def test_a_deploy_starts_a_fresh_window() -> None:
+    """The count is per-process, so a restart resets it.
+
+    Nothing persists the stamps, which is what makes a redeploy (or the pod roll
+    a variable change causes) start the new hour empty.
+    """
+    limiter = fanout.RateLimiter(limit=100, window_seconds=3600)
+    for _ in range(5):
+        assert limiter.try_acquire()[0]
+    assert limiter.status()[0] == 95
+
+    fresh = fanout.RateLimiter(limit=100, window_seconds=3600)
+    assert fresh.status()[0] == 100
+
+
+def test_the_100_limit_refuses_the_101st_run() -> None:
+    now = [0.0]
+    limiter = fanout.RateLimiter(limit=100, window_seconds=3600, clock=lambda: now[0])
+    for _ in range(100):
+        assert limiter.try_acquire()[0]
+    allowed, wait = limiter.try_acquire()
+    assert not allowed and 0 < wait <= 3600

@@ -781,7 +781,13 @@ TRIAGE_MAX_MESSAGE_CHARS = 2000
 TRIAGE_ROUTER_MIN_CONFIDENCE = 0.8
 
 _triage_busy = False
-_triage_limiter = fanout.RateLimiter(limit=20, window_seconds=3600.0)
+# Triage-crew runs are capped at TRIAGE_RUNS_PER_HOUR in any rolling hour. The
+# default is 100, not the 20 the other pages use: this page is the one staff demo
+# from directly. The cap is per-process state, so a restart (a redeploy, or a
+# variable change rolling the pod) starts a fresh window — that is also how the
+# count is reset when the limit changes.
+TRIAGE_RUNS_PER_HOUR = 100
+_triage_limiter = fanout.RateLimiter(limit=TRIAGE_RUNS_PER_HOUR, window_seconds=3600.0)
 
 
 class TriageConfig(BaseModel):

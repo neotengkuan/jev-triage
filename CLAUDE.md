@@ -57,7 +57,9 @@ the reader types, with the crew's verbose console output streamed line by line.
 - `OTEL_SDK_DISABLED`, `CREWAI_TRACING_ENABLED=false` and
   `CREWAI_DISABLE_VERSION_CHECK` are set before crewai is imported: without them
   every verbose run traces to telemetry.crewai.com and checks PyPI.
-- 20 runs per rolling hour, one at a time, same `RateLimiter` as Fan-out.
+- 100 runs per rolling hour, one at a time (`TRIAGE_RUNS_PER_HOUR` in `main.py`) —
+  higher than the other pages' 20, because staff demo from this one. The count
+  is per-process, so a redeploy or a pod roll starts a fresh hour.
 
 ## Triage Crew page (`/triage-crew`)
 

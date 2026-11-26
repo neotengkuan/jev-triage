@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Jev Triage",
-    "version": "1.5.0",
+    "version": "1.5.1",
     "description": "Four demo pages for Nanyang Limousine. The triage page runs the Jev traffic-light script (limo_jev.py) as a subprocess and streams its verbose stdout/stderr as Server-Sent Events. The Fan-out page runs four independent copy jobs from one fixed sample booking twice — one by one, then all at once — and reports both stopwatches and token totals. The Crew page runs a two-agent CrewAI crew on a message and streams its verbose output line by line. The Triage Crew page runs a four-stage crew — Jev routes the intent, a clerk gathers the facts for that intent (a new-booking assessment, a fare from a made-up fare table, a flight-number lookup, or a booking lookup), a writer drafts a reply of at most 80 words, and a checker passes it or sends it back for up to three rounds — and streams the trace with each round numbered. Booking details are only revealed when the sender's phone matches the booking's. A message a person must pick up now is flagged URGENT. No crew sends, books or refunds anything; they only draft."
   },
   "paths": {
@@ -460,7 +460,7 @@
           },
           "runs_per_hour": {
             "type": "integer",
-            "description": "Hard cap on runs in any rolling hour."
+            "description": "Hard cap on triage-crew runs in any rolling hour (100)."
           },
           "runs_remaining": {
             "type": "integer",
