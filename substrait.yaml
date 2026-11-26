@@ -4,3 +4,6 @@ description: >
   table, or one customer message typed in. A minimal demo wrapper for the
   triage script, for the operator who wants to see a message's RED / AMBER /
   GREEN reading without opening a terminal.
+# Skill/plugin version this app was last deployed with — stamped by
+# /substrait:deploy; do not edit by hand.
+scaffold_version: 2026.09.22.075110
