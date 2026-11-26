@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Jev Triage",
-    "version": "1.4.0",
-    "description": "Four demo pages for Nanyang Limousine. The triage page runs the Jev traffic-light script (limo_jev.py) as a subprocess and streams its verbose stdout/stderr as Server-Sent Events. The Fan-out page runs four independent copy jobs from one fixed sample booking twice — one by one, then all at once — and reports both stopwatches and token totals. The Crew page runs a two-agent CrewAI crew on a message and streams its verbose output line by line. The Triage Crew page runs a four-stage crew — Jev routes the intent, a booking clerk either looks an existing booking up in a made-up bookings file or, when the customer is asking for a new booking, reports which details are present and which are missing, a writer drafts a reply of at most 80 words, and a checker passes it or sends it back for up to three rounds — and streams the trace with each round numbered. No crew sends, books or refunds anything; they only draft."
+    "version": "1.5.0",
+    "description": "Four demo pages for Nanyang Limousine. The triage page runs the Jev traffic-light script (limo_jev.py) as a subprocess and streams its verbose stdout/stderr as Server-Sent Events. The Fan-out page runs four independent copy jobs from one fixed sample booking twice — one by one, then all at once — and reports both stopwatches and token totals. The Crew page runs a two-agent CrewAI crew on a message and streams its verbose output line by line. The Triage Crew page runs a four-stage crew — Jev routes the intent, a clerk gathers the facts for that intent (a new-booking assessment, a fare from a made-up fare table, a flight-number lookup, or a booking lookup), a writer drafts a reply of at most 80 words, and a checker passes it or sends it back for up to three rounds — and streams the trace with each round numbered. Booking details are only revealed when the sender's phone matches the booking's. A message a person must pick up now is flagged URGENT. No crew sends, books or refunds anything; they only draft."
   },
   "paths": {
     "/health": {
@@ -182,7 +182,7 @@
         "tags": [
           "triage-crew"
         ],
-        "description": "Stages: Jev routes the intent (below the confidence threshold the run stops with outcome `staff decides`). For intent `booking` the message is a NEW booking, so nothing is looked up: the clerk reports which of name, contact number, travel date, pickup time, pickup address, drop-off address and number of passengers are present and which are missing, and flags a message that quotes an existing reference. For every other intent the clerk looks one booking up by reference then by a phone that matches exactly one active booking. The writer drafts a reply of at most 80 words; the checker passes it or sends it back, at most three rounds. A reply is not allowed to confirm a booking, and on the booking path it must ask for the missing details. The crew only drafts; nothing is sent. At most one run is in progress at a time and at most 20 are allowed in any rolling hour.",
+        "description": "Stages: Jev routes the intent and its urgency (below the confidence threshold the run stops with outcome `staff decides`). `booking` and `fare_question` skip the booking lookup; every other intent looks one booking up. A fare is quoted only from the made-up fare table, as a “from” price, and the final fare is confirmed on booking; if the route or car is not in the table, staff quote. A driver-status message with a flight number is matched by flight and today's date, and only when exactly one active booking matches. Booking details and the passenger's name are revealed only when the sender's phone matches the booking's. A complaint about a pickup still in the future must not apologise for a missed pickup. A reply that hands off to staff must ask for a name and contact number unless one is already known, may not claim actions the crew did not take, and is signed Nanyang Limousine. The final record carries `urgent`: true when the outcome is staff-decides and the guess is driver_status or complaint, or when urgency is 3.5 or more.",
         "requestBody": {
           "required": true,
           "content": {
@@ -575,9 +575,12 @@
               "agent",
               "tool",
               "round",
+              "fare",
+              "flight",
+              "privacy",
               "router_error"
             ],
-            "description": "For `trace`: which event. `clerk` means a new-booking assessment (no lookup); `agent` and `tool` are the lookup path."
+            "description": "For `trace`: which event. `clerk` is a new-booking assessment, `fare` a fare-table lookup, `flight` a flight-number lookup, `privacy` a refused detail reveal; `agent`/`tool` are the booking lookup."
           },
           "intent": {
             "type": [
@@ -778,6 +781,54 @@
                 ]
               }
             }
+          },
+          "urgency": {
+            "type": "number",
+            "description": "For the final record: Jev's urgency (0-4)."
+          },
+          "amount": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For a fare trace: the table price, or null."
+          },
+          "route": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For a fare trace: the matched fare route key."
+          },
+          "car": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For a fare trace: the matched car."
+          },
+          "numbers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "For a flight trace: the flight numbers found."
+          },
+          "today": {
+            "type": "string",
+            "description": "For a flight trace: the Singapore date matched against."
+          },
+          "reference": {
+            "type": "string",
+            "description": "For a privacy trace: the reference that was withheld."
+          },
+          "verified": {
+            "type": "boolean",
+            "description": "For a privacy trace: false when the sender's phone does not match."
+          },
+          "urgent": {
+            "type": "boolean",
+            "description": "For the final record: true when the page must show URGENT, staff now."
           }
         }
       },

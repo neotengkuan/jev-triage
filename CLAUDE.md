@@ -68,7 +68,7 @@ stdin, same as `crew.py`), with pure logic split out so it is testable:
 |---|---|
 | Booking lookup, `booking_facts()`, the round loop | `triage.py` |
 | Word/phone/price/date checks, `parse_verdict()` | `checks.py` |
-| Sample data (made up — no real customers) | `data/bookings.json`, `data/messages.json` |
+| Sample data (made up — no real customers) | `data/bookings.json`, `data/messages.json`, `data/fares.json` |
 
 - **Routing uses the real script.** `triage.route()` imports `limo_jev` and calls
   `ask_jev` — the audited file is not reimplemented. Below
@@ -87,13 +87,26 @@ stdin, same as `crew.py`), with pure logic split out so it is testable:
   customer already gave is visible and harmless, missing one is not. Watch the
   place patterns — inside an `re.IGNORECASE` regex a bare `[A-Z]` matches any
   letter, which once read "to book a car" as a drop-off; `(?-i:...)` guards it.
+- **Only `booking` and `fare_question` skip the lookup.** `fare_question` quotes from
+  `data/fares.json` and nowhere else: a "from S$…" price plus "the final fare is
+  confirmed on booking", or — if the route or car is not in the table — "our staff
+  will quote" and no number at all. `check_fare_reply` allows exactly the table
+  amount, so a model rounding S$88 to S$90 fails.
+- **Privacy.** Anyone can type a reference. `phone_matches_booking()` decides whether
+  the sender has shown they are the passenger; if not, `verify_reference()` returns
+  locked-down facts with no name, phone, fare or time, and the reply may only say the
+  reference exists. The code checks compare against those facts, so a leak fails.
+- **Driver status** by flight number: `find_by_flight()` needs the flight *and* today
+  (Singapore time) *and* exactly one active booking. Two matches is no match.
+- **URGENT** is computed in `is_urgent()` and put on every final record by `finish()`;
+  the page renders it red at the top, not in the trace. `compliment` is not a Jev
+  intent — `refine_intent()` recognises one inside `other`.
 - **The code checks win.** `checks.check_reply()` re-runs every rule on every draft;
-  on the booking path `checks.check_booking_reply()` adds `confirm` (the reply may
-  not assert a booking is made — asking the customer to confirm a detail is fine)
-  and, when details are missing, `asks` (the reply must ask). A round passes only
-  when the checker agent says PASS **and** the code agrees, so a checker that
-  rubber-stamps a bad draft does not get a reply shipped.
-  `parse_verdict()` treats an unreadable verdict as FAIL.
+  `check_wording()` adds the contact/honest/signature rules that apply to every
+  reply, and the intent-specific checks add the rest (`confirm`/`asks`, `no_missed_pickup`,
+  the fare rules). A round passes only when the checker agent says PASS **and** the
+  code agrees, so a checker that rubber-stamps a bad draft does not get a reply
+  shipped. `parse_verdict()` treats an unreadable verdict as FAIL.
 - **Per-task answers** come from `Task.output`, with an event-listener fallback
   (`_captured_outputs`) for when it is unset. One fresh `Crew` per round: hand-built
   tasks carry the previous draft and the checker's reason into the next round.

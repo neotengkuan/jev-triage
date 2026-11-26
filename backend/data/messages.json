@@ -68,5 +68,45 @@
     "id": "m14",
     "label": "New booking, almost no details",
     "message": "Hello, I want to book a limousine for a company event. Can you help?"
+  },
+  {
+    "id": "m15",
+    "label": "Fare question, route and car in the table",
+    "message": "How much is a ride from Changi Airport to Marina Bay Sands in a Toyota Alphard? Just want the price before I decide."
+  },
+  {
+    "id": "m16",
+    "label": "Fare question, route or car not in the table",
+    "message": "What would it cost to go from my hotel in Jurong to the Zoo in a Rolls-Royce? I need a price first."
+  },
+  {
+    "id": "m17",
+    "label": "Lost item, no booking found",
+    "message": "I left my laptop bag in the car on Monday night. Can I get it back?"
+  },
+  {
+    "id": "m18",
+    "label": "Complaint about a pickup still in the future",
+    "message": "My driver was meant to collect me at Raffles Hotel at 7pm for booking NYL-5218 and nobody has turned up. I want to complain."
+  },
+  {
+    "id": "m19",
+    "label": "Reference quoted, phone does not match (privacy)",
+    "message": "This is about booking NYL-8842. What name is on it, and what time is the pickup?"
+  },
+  {
+    "id": "m20",
+    "label": "Reference quoted, phone matches",
+    "message": "Hi, it's about NYL-8842. My number is 9123 4567, could you remind me what time the pickup is?"
+  },
+  {
+    "id": "m21",
+    "label": "Driver status with a flight number, no booking today",
+    "message": "My flight SQ 638 has landed at Terminal 3. Where is the driver and how do I find him?"
+  },
+  {
+    "id": "m22",
+    "label": "Compliment",
+    "message": "Just wanted to say your driver was excellent on our airport run last week. Please thank him."
   }
 ]

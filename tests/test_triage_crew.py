@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import sys
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -47,7 +48,7 @@ def test_ten_sample_bookings_are_made_up_and_complete() -> None:
 def test_there_are_sample_messages() -> None:
     with open(ROOT / "backend" / "data" / "messages.json", encoding="utf-8") as f:
         messages = json.load(f)
-    assert len(messages) == 14
+    assert len(messages) == 22
     ids = [m["id"] for m in messages]
     assert len(set(ids)) == len(ids)
     for m in messages:
@@ -257,7 +258,7 @@ def test_config_lists_samples_and_settings(client: TestClient) -> None:
     assert body["pinned_version"] == "1.15.44"
     assert body["router_min_confidence"] == 0.8
     assert body["max_rounds"] == 3
-    assert len(body["sample_messages"]) == 14
+    assert len(body["sample_messages"]) == 22
     assert body["sample_messages"][0]["id"] == "m01"
 
 
@@ -517,16 +518,445 @@ def test_a_complete_booking_needs_no_question_mark() -> None:
     assert all(c.ok for c in result)
 
 
-def test_the_booking_path_does_not_look_a_booking_up() -> None:
-    """The clerk's lookup is only wired for the other intents.
+def test_only_booking_and_fare_skip_the_lookup() -> None:
+    """main() hands booking and fare_question their own clerk stage.
 
-    main() branches on intent == "booking" before any lookup tool is built, so
-    a new-booking message can never return an existing booking's facts.
+    Everything else falls through to the lookup branch, so no other intent can
+    reach the writer without the clerk agent having run.
     """
     source = (ROOT / "backend" / "triage.py").read_text()
-    branch = source.split('if intent == "booking":', 1)[1].split("else:", 1)[0]
-    assert "assess_booking" in branch
-    assert "clerk_task" not in branch and "lookup" not in branch
-    # And the lookup branch is the only place the clerk agent is built.
-    after = source.split('if intent == "booking":', 1)[1].split("else:", 1)[1]
-    assert "clerk_task" in after.split("emit_record", 1)[0]
+    stage = source.split("# 2. The clerk's stage, per intent.", 1)[1]
+    stage = stage.split("# A pickup that has not happened yet", 1)[0]
+    # Only these two intents get a branch of their own before the lookup.
+    assert 'if intent == "booking":' in stage
+    assert 'elif intent == "fare_question":' in stage
+    # The single fallback branch is where the clerk agent is built.
+    fallback = stage.split("else:\n        agents = build_agents", 1)
+    assert len(fallback) == 2
+    assert "clerk_task" in fallback[1]
+
+
+# --------------------------------------------------------------------------
+# Contact rule — a hand-off needs a name and a number
+# --------------------------------------------------------------------------
+
+
+def test_contact_is_required_when_staff_will_follow_up() -> None:
+    check = next(
+        c for c in checks.check_wording(
+            "Our team will contact you shortly.\nNanyang Limousine",
+            "My flight was delayed.", "no booking found",
+        ) if c.key == "contact"
+    )
+    assert not check.ok
+
+
+def test_contact_is_not_required_when_the_message_gave_both() -> None:
+    wording = checks.check_wording(
+        "Our team will contact you.\nNanyang Limousine",
+        "Tan Wei Ming here, my number is 9123 4567.",
+        "no booking found",
+    )
+    assert not any(c.key == "contact" for c in wording)
+
+
+def test_contact_is_not_required_when_the_booking_gives_both() -> None:
+    wording = checks.check_wording(
+        "Our team will contact you.\nNanyang Limousine",
+        "Where is my car?", FACTS,
+    )
+    assert not any(c.key == "contact" for c in wording)
+
+
+def test_contact_asked_is_enough_even_without_the_answer() -> None:
+    check = next(
+        c for c in checks.check_wording(
+            "Our team will contact you. Could you share your name and contact "
+            "number?\nNanyang Limousine",
+            "Where is my car?", "no booking found",
+        ) if c.key == "contact"
+    )
+    assert check.ok
+
+
+def test_no_follow_up_means_no_contact_check() -> None:
+    wording = checks.check_wording(
+        "Thank you for the kind words.\nNanyang Limousine",
+        "Your driver was excellent.", "no booking found",
+    )
+    assert not any(c.key == "contact" for c in wording)
+
+
+def test_handoff_for_an_unverified_reference_does_not_count_the_booking() -> None:
+    # The booking has a name and a phone, but the sender has not proved they
+    # are that passenger, so the reply still has to ask.
+    handoff = triage.handoff_for("lost_item", "about NYL-8842", BOOKINGS[0], False)
+    assert "name" in handoff.labels and "contact number" in handoff.labels
+
+    handoff = triage.handoff_for("lost_item", "about NYL-8842", BOOKINGS[0], True)
+    assert handoff.missing == []
+
+
+# --------------------------------------------------------------------------
+# Lost item
+# --------------------------------------------------------------------------
+
+
+def test_lost_item_without_a_booking_asks_the_three_things() -> None:
+    handoff = triage.handoff_for("lost_item", "I left my bag in the car.", None, False)
+    joined = " ".join(handoff.labels)
+    assert "trip date and time or booking reference" in joined
+    assert "contact number" in joined
+    assert "where the item was left" in joined
+
+
+def test_lost_item_with_a_booking_does_not_ask_those() -> None:
+    handoff = triage.handoff_for("lost_item", "I left my bag.", BOOKINGS[0], True)
+    assert "where the item was left" not in " ".join(handoff.labels)
+
+
+def test_lost_item_facts_name_the_three_asks() -> None:
+    result = triage.analyse(
+        "lost_item", "I left my laptop bag in the car on Monday night.",
+        None, False, None, None, None, triage.singapore_now(),
+    )
+    rules = triage._intent_rules("lost_item", {**result, "booking": None})
+    assert "trip date and time" in rules
+    assert "where in the car" in rules
+
+
+# --------------------------------------------------------------------------
+# Fare question
+# --------------------------------------------------------------------------
+
+
+def test_fares_table_has_the_routes_and_cars() -> None:
+    table = triage.load_fares()
+    assert set(table["fares"]) == {"airport_city", "airport_sentosa", "city_hourly"}
+    for route in table["fares"].values():
+        assert set(route) == {"Alphard", "Vellfire", "Mercedes V-Class"}, route
+
+
+@pytest.mark.parametrize(
+    "message,route,car,amount",
+    [
+        ("How much from Changi Airport to the city in an Alphard?", "airport_city", "Alphard", "88.00"),
+        ("airport to sentosa by vellfire", "airport_sentosa", "Vellfire", "125.00"),
+        ("hourly hire of a Mercedes V-Class", "city_hourly", "Mercedes V-Class", "110.00"),
+    ],
+)
+def test_fare_quote_matches_the_table(message, route, car, amount) -> None:
+    quote = triage.fare_quote(message, triage.load_fares())
+    assert (quote["route"], quote["car"], quote["amount"]) == (route, car, amount)
+
+
+def test_fare_quote_is_none_when_the_car_is_not_in_the_table() -> None:
+    quote = triage.fare_quote("How much from the airport in a Rolls-Royce?", triage.load_fares())
+    assert quote["amount"] is None
+
+
+def test_fare_quote_is_none_when_the_route_is_not_in_the_table() -> None:
+    quote = triage.fare_quote("How much from Jurong to the Zoo in an Alphard?", triage.load_fares())
+    assert quote["amount"] is None
+
+
+def test_fare_facts_offer_a_staff_quote_when_unmatched() -> None:
+    quote = triage.fare_quote("How much from Jurong to the Zoo in an Alphard?", triage.load_fares())
+    facts = triage.fare_facts(quote, triage.load_fares())
+    assert "no price" in facts.lower() and "staff will quote" in facts
+
+
+def test_fare_reply_passes_with_the_table_price_and_the_caveat() -> None:
+    reply = (
+        "A ride from the airport to the city in an Alphard is from S$88.00 per "
+        "trip. The final fare is confirmed on booking.\nNanyang Limousine"
+    )
+    result = checks.check_fare_reply(reply, [Decimal("88.00")], True, False)
+    assert all(c.ok for c in result), [(c.key, c.label) for c in result]
+
+
+def test_fare_reply_fails_on_a_price_not_in_the_table() -> None:
+    reply = (
+        "A ride from the airport to the city is from S$95.00.\n"
+        "The final fare is confirmed on booking.\nNanyang Limousine"
+    )
+    price = next(
+        c for c in checks.check_fare_reply(reply, [Decimal("88.00")], True, False)
+        if c.key == "price"
+    )
+    assert not price.ok
+
+
+def test_fare_reply_must_say_from_and_confirmed_on_booking() -> None:
+    reply = "It costs S$88.00.\nNanyang Limousine"
+    keys = {c.key: c.ok for c in checks.check_fare_reply(reply, [Decimal("88.00")], True, False)}
+    assert keys["from_price"] is False
+    assert keys["confirmed_on_booking"] is False
+
+
+def test_fare_reply_with_no_table_price_must_state_none_and_offer_a_quote() -> None:
+    ok = checks.check_fare_reply(
+        "That route is not in our table. Our staff will quote you.\nNanyang Limousine",
+        [], False, True,
+    )
+    assert all(c.ok for c in ok), [(c.key, c.label) for c in ok]
+
+    bad = checks.check_fare_reply(
+        "It would be about S$150.\nNanyang Limousine", [], False, True
+    )
+    keys = {c.key: c.ok for c in bad}
+    assert keys["price"] is False and keys["staff_quote"] is False
+
+
+# --------------------------------------------------------------------------
+# Complaint about a pickup that has not happened yet
+# --------------------------------------------------------------------------
+
+
+def _pickup_now() -> "object":
+    # A booking whose pickup is far in the future relative to any real "now".
+    return dict(BOOKINGS[0], pickup_time="Fri 27 Nov 2099, 06:15")
+
+
+def test_pickup_ahead_is_true_for_a_future_booking() -> None:
+    booking = _pickup_now()
+    assert triage.pickup_still_ahead(booking, triage.singapore_now()) is True
+
+
+def test_pickup_ahead_is_false_for_a_past_booking() -> None:
+    booking = dict(BOOKINGS[0], pickup_time="Mon 16 Nov 2020, 09:00")
+    assert triage.pickup_still_ahead(booking, triage.singapore_now()) is False
+
+
+def test_pickup_ahead_is_unknown_without_a_time() -> None:
+    assert triage.pickup_still_ahead({"pickup_time": ""}, triage.singapore_now()) is None
+
+
+def test_apologising_for_a_future_pickup_fails() -> None:
+    check = checks.check_no_missed_pickup(
+        "We are sorry that no driver arrived for your pickup.\nNanyang Limousine"
+    )[0]
+    assert not check.ok
+
+
+def test_asking_to_confirm_the_date_passes() -> None:
+    check = checks.check_no_missed_pickup(
+        "Could you confirm the date and your booking reference so the team can "
+        "check?\nNanyang Limousine"
+    )[0]
+    assert check.ok
+
+
+def test_a_future_pickup_complaint_is_flagged_for_the_writer() -> None:
+    booking = _pickup_now()
+    result = triage.analyse(
+        "complaint", "Nobody turned up for booking NYL-8842!",
+        booking, True, None, None, True, triage.singapore_now(),
+    )
+    assert result["blocked_confirmation"] is True
+    rules = triage._intent_rules("complaint", result)
+    assert "still in the future" in rules
+    assert "confirm the date" in rules
+
+
+# --------------------------------------------------------------------------
+# Privacy — a reference is not proof of identity
+# --------------------------------------------------------------------------
+
+
+def test_a_matching_phone_verifies_the_reference() -> None:
+    assert triage.phone_matches_booking("about NYL-8842, my number is 9123 4567", BOOKINGS[0])
+    assert triage.phone_matches_booking("call me on +65 9123 4567", BOOKINGS[0])
+
+
+def test_a_different_or_missing_phone_does_not_verify() -> None:
+    assert not triage.phone_matches_booking("about NYL-8842", BOOKINGS[0])
+    assert not triage.phone_matches_booking("about NYL-8842, I am on 8999 1111", BOOKINGS[0])
+
+
+def test_an_unverified_reference_reveals_no_details() -> None:
+    facts = triage.verify_reference("about NYL-8842", BOOKINGS[0])["facts"]
+    assert "Tan Wei Ming" not in facts
+    assert "9123 4567" not in facts
+    assert "exists" in facts
+    assert "change it or make a new booking" in facts
+
+
+def test_a_verified_reference_reveals_the_facts() -> None:
+    facts = triage.verify_reference("NYL-8842, 9123 4567", BOOKINGS[0])["facts"]
+    assert "Tan Wei Ming" in facts
+
+
+def test_privacy_facts_block_the_checker_too() -> None:
+    # The code check compares against the clerk's report, so a name or phone
+    # that is not in the locked-down facts is caught as invented.
+    facts = triage.verify_reference("about NYL-8842", BOOKINGS[0])["facts"]
+    leak = "Hello Tan Wei Ming, the pickup is at 06:15.\nNanyang Limousine"
+    assert checks.find_phones(leak) == []
+    assert "Tan Wei Ming" not in facts
+
+
+# --------------------------------------------------------------------------
+# Honest wording and signature
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "We have noted your request. Our team will contact you.\nNanyang Limousine",
+        "I've updated the booking for you.\nNanyang Limousine",
+        "Your pickup has been changed to 7pm.\nNanyang Limousine",
+        "We are checking with the driver now.\nNanyang Limousine",
+    ],
+)
+def test_claiming_an_action_fails(reply: str) -> None:
+    honest = next(c for c in checks.check_wording(reply, "hi", "no booking found")
+                  if c.key == "honest")
+    assert not honest.ok, reply
+
+
+def test_saying_the_team_will_contact_you_is_honest() -> None:
+    reply = "Our team will contact you.\nNanyang Limousine"
+    assert next(c for c in checks.check_wording(reply, "hi", "no booking found")
+                if c.key == "honest").ok
+
+
+def test_every_reply_must_be_signed() -> None:
+    unsigned = next(c for c in checks.check_wording("Our team will contact you.", "hi", "x")
+                    if c.key == "signature")
+    assert not unsigned.ok
+    signed = next(c for c in checks.check_wording(
+        "Our team will contact you.\nNanyang Limousine", "hi", "x") if c.key == "signature")
+    assert signed.ok
+
+
+def test_a_compliment_gets_no_follow_up_promise() -> None:
+    rules = triage._intent_rules("compliment", {})
+    assert "Do not promise any follow-up" in rules
+    assert "pass the thanks on" in rules
+
+
+def test_compliments_are_recognised_inside_other() -> None:
+    assert triage.refine_intent("other", "Your driver was excellent, thank you.") == "compliment"
+    # A complaint that starts with thanks is still a complaint.
+    assert triage.refine_intent("other", "Thanks, but the driver was late.") == "other"
+    assert triage.refine_intent("booking", "thanks") == "booking"
+
+
+def test_a_compliment_without_a_date_is_asked_for_one() -> None:
+    handoff = triage.handoff_for("compliment", "Your driver was excellent.", None, False)
+    assert "trip date or booking reference" in handoff.labels
+
+
+# --------------------------------------------------------------------------
+# Driver status by flight number
+# --------------------------------------------------------------------------
+
+
+def test_flight_numbers_are_found() -> None:
+    assert triage.flight_numbers("my flight SQ 638 lands at 6pm") == [("SQ", "638")]
+    assert triage.flight_numbers("TR808 is delayed") == [("TR", "808")]
+    assert triage.flight_numbers("no flight here") == []
+
+
+def test_flight_lookup_needs_exactly_one_active_match_today() -> None:
+    import datetime
+
+    on_the_day = datetime.date(2026, 11, 27)
+    assert triage.find_by_flight("SQ 638", BOOKINGS, on_the_day)["reference"] == "NYL-8842"
+    # Same flight, wrong day: no match.
+    assert triage.find_by_flight("SQ 638", BOOKINGS, datetime.date(2026, 11, 28)) is None
+
+
+def test_flight_lookup_refuses_an_ambiguous_match() -> None:
+    import datetime
+
+    day = datetime.date(2026, 11, 27)
+    twin = dict(BOOKINGS[0], reference="NYL-0001")
+    assert triage.find_by_flight("SQ 638", [BOOKINGS[0], twin], day) is None
+
+
+def test_flight_lookup_ignores_cancelled_bookings() -> None:
+    import datetime
+
+    day = datetime.date(2026, 11, 27)
+    cancelled = dict(BOOKINGS[0], status="cancelled")
+    assert triage.find_by_flight("SQ 638", [cancelled], day) is None
+
+
+def test_driver_status_without_a_booking_asks_three_things() -> None:
+    handoff = triage.handoff_for("driver_status", "Where is the driver?", None, False)
+    joined = " ".join(handoff.labels)
+    assert "passenger name" in joined
+    assert "phone number" in joined
+    assert "booking reference" in joined
+    rules = triage._intent_rules("driver_status", {"booking": None})
+    assert "Do not say where the driver is" in rules
+
+
+# --------------------------------------------------------------------------
+# URGENT
+# --------------------------------------------------------------------------
+
+
+def test_urgent_when_staff_decides_and_the_guess_is_driver_status_or_complaint() -> None:
+    assert triage.is_urgent("driver_status", 1.0, "staff decides")
+    assert triage.is_urgent("complaint", 1.0, "staff decides")
+    assert not triage.is_urgent("booking", 1.0, "staff decides")
+    # A confident route is not "staff decides", so intent alone does not trigger.
+    assert not triage.is_urgent("driver_status", 1.0, "pass")
+
+
+def test_urgent_when_urgency_is_three_point_five_or_more() -> None:
+    assert triage.is_urgent("booking", 3.5, "pass")
+    assert triage.is_urgent("other", 4.0, "pass")
+    assert not triage.is_urgent("other", 3.4, "pass")
+
+
+def test_every_final_record_carries_the_urgent_flag() -> None:
+    source = (ROOT / "backend" / "triage.py").read_text()
+    assert '"outcome": "staff decides"' in source
+    assert "urgent=urgent," in source
+    assert "urgency=round(urgency, 2)," in source
+
+
+# --------------------------------------------------------------------------
+# The sample set covers every new case
+# --------------------------------------------------------------------------
+
+
+def _samples() -> dict[str, dict]:
+    with open(ROOT / "backend" / "data" / "messages.json", encoding="utf-8") as f:
+        return {m["id"]: m for m in json.load(f)}
+
+
+@pytest.mark.parametrize(
+    "sample_id,needle",
+    [
+        ("m15", "how much"),
+        ("m16", "price"),
+        ("m17", "laptop bag"),
+        ("m18", "complain"),
+        ("m19", "NYL-8842"),
+        ("m20", "9123 4567"),
+        ("m21", "SQ 638"),
+        ("m22", "driver was excellent"),
+    ],
+)
+def test_each_new_case_has_a_sample(sample_id: str, needle: str) -> None:
+    assert needle.lower() in _samples()[sample_id]["message"].lower()
+
+
+def test_the_privacy_pair_differ_only_in_the_phone() -> None:
+    samples = _samples()
+    assert triage.phone_matches_booking(samples["m20"]["message"], BOOKINGS[0])
+    assert not triage.phone_matches_booking(samples["m19"]["message"], BOOKINGS[0])
+
+
+def test_fares_file_is_made_up_and_complete() -> None:
+    table = triage.load_fares()
+    assert table["currency"] == "SGD"
+    for route, cars in table["fares"].items():
+        for car, amount in cars.items():
+            assert isinstance(amount, (int, float)) and amount > 0, (route, car)

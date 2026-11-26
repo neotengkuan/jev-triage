@@ -39,6 +39,7 @@ os.environ.setdefault("CREWAI_TRACING_ENABLED", "false")
 os.environ.setdefault("CREWAI_DISABLE_VERSION_CHECK", "true")
 
 import contextlib  # noqa: E402
+import datetime  # noqa: E402
 import time  # noqa: E402
 
 import crewai  # noqa: E402
@@ -48,8 +49,9 @@ from crewai.events.types.task_events import TaskCompletedEvent  # noqa: E402
 from crewai.tools import tool  # noqa: E402
 
 import checks  # noqa: E402
-from fanout import llm_settings  # noqa: E402
-from dataclasses import dataclass  # noqa: E402
+from fanout import find_phones, llm_settings  # noqa: E402
+from dataclasses import dataclass, field  # noqa: E402
+from decimal import Decimal  # noqa: E402
 
 PINNED_CREWAI = "1.15.44"
 
@@ -331,6 +333,390 @@ def plan_facts(plan: BookingPlan) -> str:
 
 
 # --------------------------------------------------------------------------
+# Privacy — a reference alone does not prove who is writing
+# --------------------------------------------------------------------------
+#
+# Anyone can type "NYL-8842". The booking's details and the passenger's name
+# are only for someone who has shown they are that passenger, which here means
+# a phone number in the message that matches the booking's. Short of that the
+# reply may acknowledge that the reference exists and ask what is wanted, and
+# nothing else.
+
+
+def _digits(text: str) -> str:
+    return "".join(c for c in (text or "") if c.isdigit())
+
+
+def phone_matches_booking(message: str, booking: dict) -> bool:
+    """Whether the message carries the booking's own phone number."""
+    booked = _digits(booking.get("phone", ""))
+    if len(booked) < 8:
+        return False
+    for found in find_phones(message or ""):
+        got = _digits(found)
+        if got and (booked.endswith(got[-8:]) or got.endswith(booked[-8:])):
+            return True
+    return False
+
+
+def verify_reference(message: str, booking: dict) -> dict:
+    """The facts to give, or a locked-down answer, for a quoted reference."""
+    if phone_matches_booking(message, booking):
+        return {"verified": True, "facts": booking_facts(booking)}
+    return {
+        "verified": False,
+        "facts": (
+            "The message quotes booking reference "
+            f"{booking.get('reference', '')}, which exists.\n"
+            "The sender's phone number does not match the booking's, so no "
+            "booking details and no passenger name may be given.\n"
+            "Say only that the reference exists, and ask whether they want to "
+            "change it or make a new booking. Ask for the contact number on the "
+            "booking so the team can verify."
+        ),
+    }
+
+
+# --------------------------------------------------------------------------
+# Driver status — a flight number and today's date can identify a booking
+# --------------------------------------------------------------------------
+
+_FLIGHT_CANDIDATES = (
+    re.compile(r"\b([A-Z]{2})\s?(\d{1,4})\b"),           # SQ 638, MH611
+    re.compile(r"\b([A-Z]\d)\s?(\d{1,4})\b"),            # TR808, 3K 123
+)
+
+
+def flight_numbers(message: str) -> list[tuple[str, str]]:
+    """Airline-and-number pairs found in a message, normalised to "SQ 638"."""
+    found: list[tuple[str, str]] = []
+    text = message or ""
+    taken: list[tuple[int, int]] = []
+    for pattern in _FLIGHT_CANDIDATES:
+        for match in pattern.finditer(text):
+            if any(start <= match.start() < end for start, end in taken):
+                continue
+            taken.append((match.start(), match.end()))
+            found.append((match.group(1).upper(), match.group(2)))
+    return found
+
+
+def _booking_flight(booking: dict) -> tuple[str, str] | None:
+    raw = (booking.get("flight_number") or "").strip().upper().replace(" ", "")
+    match = re.fullmatch(r"([A-Z]{2}|[A-Z]\d)(\d{1,4})", raw)
+    return (match.group(1), match.group(2)) if match else None
+
+
+def _booking_date(booking: dict):
+    """The booking's pickup date as a date, from "Fri 27 Nov 2026, 06:15"."""
+    text = booking.get("pickup_time") or ""
+    match = re.search(r"(\d{1,2})\s+([A-Za-z]{3,9})\.?\s+(\d{4})", text)
+    if not match:
+        return None
+    months = {
+        "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+        "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+    }
+    month = months.get(match.group(2)[:3].lower())
+    if month is None:
+        return None
+    try:
+        return datetime.date(int(match.group(3)), month, int(match.group(1)))
+    except ValueError:
+        return None
+
+
+def find_by_flight(
+    message: str, bookings: list[dict], today: "datetime.date"
+) -> dict | None:
+    """The one active booking matching the message's flight number and today.
+
+    Exactly one, or nothing: two bookings on the same flight today is no match,
+    because the crew must not pick which passenger is writing.
+    """
+    flights = flight_numbers(message)
+    if not flights:
+        return None
+    matches = []
+    for booking in bookings:
+        if booking.get("status") != "active":
+            continue
+        booking_flight = _booking_flight(booking)
+        if booking_flight is None or booking_flight not in flights:
+            continue
+        if _booking_date(booking) != today:
+            continue
+        matches.append(booking)
+    return matches[0] if len(matches) == 1 else None
+
+
+# --------------------------------------------------------------------------
+# Fares — quoted only from data/fares.json
+# --------------------------------------------------------------------------
+
+FARES_PATH = os.path.join(HERE, "data", "fares.json")
+
+
+def load_fares(path: str = FARES_PATH) -> dict:
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+_FARE_ROUTES: tuple[tuple[str, re.Pattern], ...] = (
+    ("airport_sentosa", re.compile(
+        r"\bairport\b.*\bsentosa\b|\bsentosa\b.*\bairport\b", re.IGNORECASE)),
+    ("city_hourly", re.compile(
+        r"\b(?:per|an|by\s+the|each)\s+hour\b|\bhourly\b|\bhourly\s+hire\b"
+        r"|\bhire\s+(?:for|by)\s+(?:the\s+)?hour\b", re.IGNORECASE)),
+    ("airport_city", re.compile(
+        r"\bairport\b", re.IGNORECASE)),
+)
+
+# What the customer called the car, and the table's name for it. The template's
+# two cars plus the two the table has that the bookings do not.
+_FARE_CARS: tuple[tuple[str, re.Pattern], ...] = (
+    ("Mercedes V-Class", re.compile(r"v[\s-]?class|vito", re.IGNORECASE)),
+    ("Vellfire", re.compile(r"\bvellfire\b", re.IGNORECASE)),
+    ("Alphard", re.compile(r"\balphard\b", re.IGNORECASE)),
+)
+
+
+def fare_route(message: str) -> str | None:
+    for key, pattern in _FARE_ROUTES:
+        if pattern.search(message or ""):
+            return key
+    return None
+
+
+def fare_car(message: str) -> str | None:
+    for name, pattern in _FARE_CARS:
+        if pattern.search(message or ""):
+            return name
+    return None
+
+
+def fare_quote(message: str, table: dict) -> dict:
+    """What the table can say about this message, and what it cannot.
+
+    Returns {"route", "car", "amount", "label", "basis"} on a match, and the
+    same shape with amount None when either is missing — in which case staff
+    quote, because a guessed fare is worse than no fare.
+    """
+    route = fare_route(message)
+    car = fare_car(message)
+    quote = {
+        "route": route,
+        "car": car,
+        "amount": None,
+        "label": None,
+        "basis": None,
+    }
+    if route is None or car is None:
+        return quote
+    amount = (table.get("fares", {}).get(route, {}) or {}).get(car)
+    if amount is None:
+        return quote
+    meta = (table.get("routes", {}) or {}).get(route, {}) or {}
+    quote.update(
+        amount=f"{Decimal(str(amount)):.2f}",
+        label=meta.get("label"),
+        basis=meta.get("basis"),
+    )
+    return quote
+
+
+def fare_facts(quote: dict, table: dict) -> str:
+    """The clerk's answer for a fare question: the table row, or that it has none."""
+    currency = table.get("currency", "SGD")
+    if quote["amount"] is not None:
+        return (
+            f"Fare table: {quote['label']}, {quote['car']}, "
+            f"from {currency} {quote['amount']} {quote['basis']}.\n"
+            "This is a starting price from the fare table. The final fare is "
+            "confirmed on booking."
+        )
+    missing = []
+    if quote["route"] is None:
+        missing.append("route")
+    if quote["car"] is None:
+        missing.append("car type")
+    return (
+        "The fare table has no price for this request "
+        f"(missing or unmatched: {', '.join(missing) or 'route and car'}).\n"
+        "Do not state any price. Say that our staff will quote."
+    )
+
+
+# --------------------------------------------------------------------------
+# A complaint about a pickup that has not happened yet
+# --------------------------------------------------------------------------
+
+
+def singapore_now():
+    """The current time in Singapore, whatever the container's clock is set to."""
+    try:
+        from zoneinfo import ZoneInfo
+
+        return datetime.datetime.now(ZoneInfo("Asia/Singapore"))
+    except Exception:  # noqa: BLE001 - no tzdata in a slim image
+        return datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8)))
+
+
+_MONTHS = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+_PICKUP_CLOCK = re.compile(r"\b(\d{1,2}):(\d{2})\s*(am|pm)?\b", re.IGNORECASE)
+
+
+def booking_pickup(booking: dict, now: datetime.datetime) -> datetime.datetime | None:
+    """The booking's pickup as a Singapore datetime, or None if it has none."""
+    text = booking.get("pickup_time") or ""
+    date_match = re.search(r"(\d{1,2})\s+([A-Za-z]{3,9})\.?\s+(\d{4})", text)
+    if not date_match:
+        return None
+    month = _MONTHS.get(date_match.group(2)[:3].lower())
+    if month is None:
+        return None
+    clock = _PICKUP_CLOCK.search(text)
+    if not clock:
+        return None
+    hour, minute = int(clock.group(1)), int(clock.group(2))
+    meridiem = (clock.group(3) or "").lower()
+    if meridiem == "pm" and hour < 12:
+        hour += 12
+    if meridiem == "am" and hour == 12:
+        hour = 0
+    try:
+        return datetime.datetime(
+            int(date_match.group(3)), month, int(date_match.group(1)),
+            hour, minute, tzinfo=now.tzinfo,
+        )
+    except ValueError:
+        return None
+
+
+def pickup_still_ahead(booking: dict, now: datetime.datetime) -> bool | None:
+    """True when the booking's pickup is in the future, None when unknown."""
+    pickup = booking_pickup(booking, now)
+    return None if pickup is None else pickup > now
+
+
+# --------------------------------------------------------------------------
+# Hand-off — who the customer has to give a name and number to
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Handoff:
+    """What the writer must ask for beyond the facts.
+
+    `missing` holds the labels of the details no source supplies; `extra` holds
+    the asks an intent adds on top (a trip date, where an item was left, ...).
+    """
+
+    missing: list[str]
+    extra: list[str] = field(default_factory=list)
+
+    @property
+    def labels(self) -> list[str]:
+        return self.missing + self.extra
+
+
+_CONTACT_ASK = "contact number"
+_NAME_ASK = "name"
+
+
+def handoff_for(
+    intent: str,
+    message: str,
+    booking: dict | None,
+    verified: bool,
+) -> Handoff:
+    """The asks a reply needs, given what the customer already gave.
+
+    The rule the spec sets: a reply that hands off to staff must ask for a name
+    and a contact number if neither the message nor the booking provides one.
+    Here the booking only counts when the sender has actually shown they are
+    that passenger — an unverified reference is not proof of a name or a phone.
+    """
+    have_name = name_in_message(message) or (
+        verified and bool(booking and booking.get("passenger"))
+    )
+    have_contact = bool(find_phones(message)) or (
+        verified and bool(booking and booking.get("phone"))
+    )
+
+    missing: list[str] = []
+    if not have_name:
+        missing.append(_NAME_ASK)
+    if not have_contact:
+        missing.append(_CONTACT_ASK)
+
+    extra: list[str] = []
+    if intent == "lost_item" and booking is None:
+        extra += ["trip date and time or booking reference",
+                  "where the item was left"]
+        if not have_contact:
+            extra += [_CONTACT_ASK]
+    if intent == "driver_status" and booking is None:
+        extra += ["passenger name", "phone number", "booking reference"]
+    if intent == "compliment":
+        extra += ["trip date or booking reference"]
+
+    # An intent that lists its own asks replaces the generic name/contact pair,
+    # so nothing is asked twice.
+    if intent in ("lost_item", "driver_status") and booking is None:
+        missing = []
+    if intent == "compliment":
+        missing = []
+
+    return Handoff(missing=missing, extra=extra)
+
+
+def analyse(
+    intent: str,
+    message: str,
+    booking: dict | None,
+    verified: bool,
+    plan: BookingPlan | None,
+    fare: dict | None,
+    pickup_ahead: bool | None,
+    now: datetime.datetime,
+) -> dict:
+    """Everything the writer is told and the code checks, in one place.
+
+    Kept pure so the tests can drive every intent without a model.
+    """
+    handoff = handoff_for(intent, message, booking, verified)
+
+    blocked_confirmation = False
+    if intent == "complaint" and pickup_ahead is True:
+        blocked_confirmation = True
+
+    # Facts, per intent.
+    if plan is not None:
+        facts = plan_facts(plan)
+    elif intent == "fare_question" and fare is not None:
+        facts = fare_facts(fare, load_fares())
+    elif booking is None:
+        facts = NO_BOOKING
+    elif verified:
+        facts = booking_facts(booking)
+    else:
+        facts = verify_reference(message, booking)["facts"]
+
+    return {
+        "facts": facts,
+        "handoff": handoff,
+        "blocked_confirmation": blocked_confirmation,
+        "pickup_ahead": pickup_ahead,
+        "fare": fare,
+        "now": now,
+    }
+
+
+# --------------------------------------------------------------------------
 # Trace — one line per event, printed to stdout as it happens
 # --------------------------------------------------------------------------
 
@@ -455,16 +841,114 @@ def clerk_task(agent: Agent, message: str) -> Task:
     )
 
 
-def _rules_block() -> str:
+SIGN_OFF = "Nanyang Limousine"
+
+
+def _common_rules() -> str:
     return (
-        "Rules:\n"
+        "Rules that apply to every reply:\n"
         f"- At most {checks.MAX_REPLY_WORDS} words.\n"
-        "- Use only the booking facts above. Do not state a phone number, a "
-        "price or a date that is not in them.\n"
-        "- Do not confirm a booking and do not promise a refund. Say the team "
-        "will follow up.\n"
-        "- Polite, Singapore English, addressed to the customer."
+        "- Do not state a phone number, a price or a date that is not in the "
+        "reference material above.\n"
+        "- Never say you did something you did not do. The team has not "
+        "changed, booked, cancelled, refunded, updated or checked anything. Say "
+        "“our team will contact you”; do not claim an action.\n"
+        f"- End the reply with the signature line: {SIGN_OFF}\n"
+        "- Polite, Singapore English, addressed to the customer.\n"
     )
+
+
+def _handoff_rules(result: dict) -> str:
+    handoff: Handoff = result["handoff"]
+    if not handoff.labels:
+        return ""
+    if not handoff.missing:
+        # The intent already lists its own asks; do not add the generic pair.
+        return (
+            "- Ask the customer for: " + ", ".join(handoff.extra) + ".\n"
+        )
+    lines = (
+        "- If you say staff will follow up or contact the customer, you must "
+        "also ask for: " + ", ".join(handoff.labels) + ".\n"
+    )
+    return lines
+
+
+def _intent_rules(intent: str, result: dict) -> str:
+    """The rules specific to one intent."""
+    if intent == "booking":
+        return _booking_rules_block(result["plan"])
+
+    if intent == "fare_question":
+        fare = result.get("fare") or {}
+        if fare.get("amount") is not None:
+            return (
+                "Rules for a fare question:\n"
+                "- Quote the price from the fare table above as a starting "
+                "price: write it as “from S$...”. Do not change the amount.\n"
+                "- Say the final fare is confirmed on booking.\n"
+            )
+        return (
+            "Rules for a fare question:\n"
+            "- The fare table has no price for this route or car. State no "
+            "price at all. Say that our staff will quote.\n"
+        )
+
+    if intent == "lost_item":
+        if result["booking"] is None:
+            return (
+                "Rules for a lost item with no booking found:\n"
+                "- Ask for the trip date and time or the booking reference, a "
+                "contact number, and where in the car the item was left.\n"
+            )
+        return (
+            "Rules for a lost item:\n"
+            "- Do not say the item has been found or that anyone has looked "
+            "for it. Say the team will contact the customer.\n"
+        )
+
+    if intent == "complaint":
+        if result["blocked_confirmation"]:
+            return (
+                "Rules for this complaint:\n"
+                "- The pickup in this booking is still in the future. Do not "
+                "apologise for a missed pickup or a late driver, because it has "
+                "not happened.\n"
+                "- Ask the customer to confirm the date and the booking "
+                "reference so the team can check.\n"
+            )
+        return (
+            "Rules for this complaint:\n"
+            "- Acknowledge the problem without admitting fault or promising "
+            "compensation. Say the team will contact the customer.\n"
+        )
+
+    if intent == "driver_status":
+        if result["booking"] is None:
+            return (
+                "Rules for a driver-status question with no booking found:\n"
+                "- Do not say where the driver is; the booking could not be "
+                "found.\n"
+                "- Ask for the passenger's name, phone number and booking "
+                "reference.\n"
+                "- Say the team will contact the customer.\n"
+            )
+        return (
+            "Rules for a driver-status question:\n"
+            "- Do not invent a driver location, a car plate or an arrival "
+            "time. You may state the pickup details from the booking.\n"
+            "- Say the team will contact the customer.\n"
+        )
+
+    if intent == "compliment":
+        return (
+            "Rules for a compliment:\n"
+            "- Do not promise any follow-up or contact.\n"
+            "- Say you would be glad to pass the thanks on if the customer "
+            "shares the trip date or booking reference.\n"
+        )
+
+    return ""
 
 
 def _booking_rules_block(plan: BookingPlan) -> str:
@@ -477,10 +961,12 @@ def _booking_rules_block(plan: BookingPlan) -> str:
     )
     if plan.referred is not None:
         rules += (
-            "- The message quotes a booking reference that already exists. Say "
-            "that booking already exists, and ask whether the customer wants to "
-            "change that booking or make a new one. Do not offer to book it "
-            "again, and do not confirm anything.\n"
+            "- The message quotes a booking reference that already exists. Follow "
+            "the clerk's report above exactly: it says whether the details may "
+            "be given. If they may not, say only that the reference exists and "
+            "ask whether the customer wants to change that booking or make a new "
+            "one, and ask for the contact number on the booking so the team can "
+            "verify. Do not confirm anything.\n"
         )
     if missing:
         rules += (
@@ -498,14 +984,12 @@ def _booking_rules_block(plan: BookingPlan) -> str:
     rules += (
         "- You may repeat a detail the customer already gave, but do not invent "
         "one.\n"
-        f"- At most {checks.MAX_REPLY_WORDS} words. Polite, Singapore English.\n"
     )
     return rules
 
 
-def writer_task(agent: Agent, message: str, intent: str, facts: str,
-                previous: str | None, feedback: str | None, round_no: int,
-                plan: BookingPlan | None = None) -> Task:
+def writer_task(agent: Agent, message: str, intent: str, result: dict,
+                previous: str | None, feedback: str | None, round_no: int) -> Task:
     revision = ""
     if previous is not None:
         revision = (
@@ -513,16 +997,23 @@ def writer_task(agent: Agent, message: str, intent: str, facts: str,
             f"The checker's reason:\n{feedback or 'no reason given'}\n\n"
             "Write a new draft that fixes that. Do not repeat the mistake."
         )
-    if plan is not None:
+    facts = result["facts"]
+    if result.get("plan") is not None:
         detail_block = (
             "The clerk read the message for the details a new booking needs. "
             "This is its report, and it is the only account of the details you "
             f"have:\n{facts}\n\n"
         )
-        rules = _booking_rules_block(plan)
     else:
-        detail_block = f"Booking facts (the only facts you may use):\n{facts}\n\n"
-        rules = _rules_block()
+        detail_block = (
+            "What the clerk found (this is the only reference material you "
+            f"have):\n{facts}\n\n"
+        )
+    rules = (
+        _intent_rules(intent, result)
+        + _handoff_rules(result)
+        + _common_rules()
+    )
     return Task(
         description=(
             f"Objective: write the customer a reply (round {round_no}).\n\n"
@@ -532,46 +1023,37 @@ def writer_task(agent: Agent, message: str, intent: str, facts: str,
         ),
         expected_output=(
             "The reply text only — no preamble, no notes, no quotation marks, "
-            f"at most {checks.MAX_REPLY_WORDS} words."
+            f"at most {checks.MAX_REPLY_WORDS} words, ending with the signature "
+            f"line {SIGN_OFF}."
         ),
         agent=agent,
     )
 
 
-def checker_task(agent: Agent, message: str, facts: str, draft_task: Task,
-                 plan: BookingPlan | None = None) -> Task:
-    if plan is not None:
-        missing = [d.label for d in plan.missing]
-        extra = (
-            "- it confirms a booking or says a booking is made (nothing has "
-            "been booked yet);\n"
+def checker_task(agent: Agent, message: str, intent: str, result: dict,
+                 draft_task: Task) -> Task:
+    intent_rules = _intent_rules(intent, result)
+    handoff: Handoff = result["handoff"]
+    extra = ""
+    if handoff.labels:
+        extra += (
+            "- it does not ask for: " + ", ".join(handoff.labels) + ";\n"
         )
-        if plan.referred is not None:
-            extra += (
-                "- it does not say the quoted booking already exists and ask "
-                "whether to change that booking or make a new one;\n"
-            )
-        if missing:
-            extra += (
-                "- it does not ask for these missing details: "
-                f"{', '.join(missing)};\n"
-            )
-        else:
-            extra += "- it confirms the booking instead of saying the team will follow up;\n"
-    else:
-        extra = "- it confirms a booking or promises a refund.\n"
-
     return Task(
         description=(
             "Objective: check the drafted reply against the rules.\n\n"
             f"Original customer message:\n{message}\n\n"
-            f"The clerk's report:\n{facts}\n\n"
+            f"The clerk's report:\n{result['facts']}\n\n"
             "FAIL the draft if any of these is true:\n"
             "- it contains a phone number that is not in the clerk's report;\n"
             "- it contains a price or amount that is not in the clerk's report;\n"
             "- it contains a date or time that is not in the clerk's report;\n"
             f"- it is longer than {checks.MAX_REPLY_WORDS} words;\n"
-            + extra +
+            "- it claims an action the team has not taken (changed, booked, "
+            "checked, updated, contacted);\n"
+            f"- it is not signed {SIGN_OFF};\n"
+            + extra
+            + intent_rules +
             "\nOtherwise PASS."
         ),
         expected_output=(
@@ -581,6 +1063,7 @@ def checker_task(agent: Agent, message: str, facts: str, draft_task: Task,
         agent=agent,
         context=[draft_task],
     )
+
 
 
 @contextlib.contextmanager
@@ -608,14 +1091,14 @@ def _output_of(task: Task, captured: dict[int, str]) -> str:
     return _text(task.output) or captured.get(id(task), "")
 
 
-def run_round(llm, message: str, intent: str, facts: str, result_holder: dict,
-              round_no: int, previous: str | None, feedback: str | None,
-              plan: BookingPlan | None = None) -> tuple[str, str]:
+def run_round(llm, message: str, intent: str, result: dict, result_holder: dict,
+              round_no: int, previous: str | None,
+              feedback: str | None) -> tuple[str, str]:
     """One writer + checker round. Returns (draft, checker_verdict_text)."""
     agents = build_agents(llm, result_holder)
-    draft_task = writer_task(agents["writer"], message, intent, facts,
-                             previous, feedback, round_no, plan)
-    check_task = checker_task(agents["checker"], message, facts, draft_task, plan)
+    draft_task = writer_task(agents["writer"], message, intent, result,
+                             previous, feedback, round_no)
+    check_task = checker_task(agents["checker"], message, intent, result, draft_task)
     crew = Crew(
         agents=[agents["writer"], agents["checker"]],
         tasks=[draft_task, check_task],
@@ -637,8 +1120,19 @@ def _text(output) -> str:
     return str(output).strip()
 
 
-def route(settings, message: str) -> tuple[str, float] | None:
-    """Jev's intent and confidence, or None when Jev cannot be asked."""
+@dataclass(frozen=True)
+class Route:
+    intent: str
+    confidence: float
+    urgency: float
+
+
+def route(settings, message: str) -> Route | None:
+    """Jev's intent, its confidence and its urgency, or None if Jev is unreachable.
+
+    Urgency is read here, not only the intent: an urgent message that Jev is
+    unsure about still needs a person now, and main() marks that URGENT.
+    """
     import limo_jev
 
     key = os.environ.get("TYPESAFE_API_KEY", "").strip()
@@ -650,8 +1144,57 @@ def route(settings, message: str) -> tuple[str, float] | None:
         trace("router_error", message=str(exc)[:300])
         return None
     intent = answers["intent"]
+    urgency = answers["urgency"]
     confidence = intent.confidence if intent.confidence is not None else 0.0
-    return str(intent.value), float(confidence)
+    return Route(
+        intent=str(intent.value),
+        confidence=float(confidence),
+        urgency=float(urgency.value),
+    )
+
+
+# --------------------------------------------------------------------------
+# URGENT — a message a person has to pick up now
+# --------------------------------------------------------------------------
+
+URGENT_URGENCY = 3.5
+URGENT_INTENTS = ("driver_status", "complaint")
+
+
+_COMPLIMENT = re.compile(
+    r"\b(?:thank\s+you|thanks|praise|compliment|excellent|outstanding|"
+    r"very\s+professional|brilliant|fantastic|great\s+job|went\s+above)\b",
+    re.IGNORECASE,
+)
+# A message can be "thank you" and still be a complaint ("thanks, but ...").
+_COMPLAINT_MARKERS = re.compile(
+    r"\b(?:complain\w*|unacceptable|terrible|awful|late|no\s+driver|"
+    r"didn'?t\s+arrive|worst)\b",
+    re.IGNORECASE,
+)
+
+
+def refine_intent(intent: str, message: str) -> str:
+    """Jev has no "compliment" intent, so recognise one inside "other".
+
+    A compliment is thanks without a complaint attached — "thanks, but the
+    driver was late" is still a complaint, and Jev already routes that one.
+    """
+    if intent == "other" and _COMPLIMENT.search(message or "") \
+            and not _COMPLAINT_MARKERS.search(message or ""):
+        return "compliment"
+    return intent
+
+
+def is_urgent(intent: str, urgency: float, outcome: str) -> bool:
+    """Whether the run must be flagged URGENT, staff now, in red.
+
+    Two routes to URGENT: a message that could not be routed confidently and is
+    about a driver or a complaint, or any message Jev scores at 3.5 or above.
+    """
+    if urgency >= URGENT_URGENCY:
+        return True
+    return outcome == "staff decides" and intent in URGENT_INTENTS
 
 
 # --------------------------------------------------------------------------
@@ -687,11 +1230,24 @@ def main() -> int:
         return 2
 
     started = time.monotonic()
+    now = singapore_now()
+
+    def finish(record: dict, intent: str, urgency: float) -> int:
+        """Emit the final record with the URGENT flag filled in."""
+        outcome = record.get("outcome", "staff decides")
+        urgent = is_urgent(intent, urgency, outcome)
+        record.update(
+            urgent=urgent,
+            urgency=round(urgency, 2),
+            seconds=round(time.monotonic() - started, 1),
+        )
+        emit_record(record)
+        return 0
 
     # 1. Route.
     routed = route(settings, message)
     if routed is None:
-        emit_record({
+        return finish({
             "outcome": "staff decides",
             "reason": "Jev could not be asked, so no intent was decided.",
             "intent": None,
@@ -699,17 +1255,16 @@ def main() -> int:
             "facts": None,
             "reply": None,
             "rounds": [],
-            "seconds": round(time.monotonic() - started, 1),
-        })
-        return 0
-    intent, confidence = routed
-    trace("route", intent=intent, confidence=round(confidence, 2),
-          threshold=ROUTER_MIN_CONFIDENCE)
+        }, "", 0.0)
 
-    if intent not in INTENTS:
-        intent = "other"
+    intent = routed.intent if routed.intent in INTENTS else "other"
+    intent = refine_intent(intent, message)
+    confidence = routed.confidence
+    trace("route", intent=intent, confidence=round(confidence, 2),
+          urgency=round(routed.urgency, 2), threshold=ROUTER_MIN_CONFIDENCE)
+
     if confidence < ROUTER_MIN_CONFIDENCE:
-        emit_record({
+        return finish({
             "outcome": "staff decides",
             "reason": (
                 f"Jev answered {intent} with confidence {confidence:.2f}, below "
@@ -720,40 +1275,91 @@ def main() -> int:
             "facts": None,
             "reply": None,
             "rounds": [],
-            "seconds": round(time.monotonic() - started, 1),
-        })
-        return 0
+        }, intent, routed.urgency)
 
-    # 2. A "booking" message is a NEW booking: the clerk must not look one up.
-    #    It reads the message instead and reports what is present and missing.
-    #    Every other intent looks the booking up as before.
+    # 2. The clerk's stage, per intent. Only booking and fare_question skip the
+    #    lookup; every other intent looks a booking up as before.
     llm = build_llm(settings)
     holder: dict = {}
+    bookings = load_bookings()
     plan: BookingPlan | None = None
+    fare: dict | None = None
+    booking: dict | None = None
+    verified = False
+    pickup_ahead: bool | None = None
+
     if intent == "booking":
-        plan = assess_booking(message, load_bookings())
-        facts = plan_facts(plan)
+        plan = assess_booking(message, bookings)
         trace("clerk", intent="booking", present=[d.key for d in plan.present],
               missing=[d.key for d in plan.missing],
               referred=(plan.referred or {}).get("reference"))
-        emit_record({"phase": "clerk", "facts": facts, "intent": intent,
+        emit_record({"phase": "clerk", "intent": intent,
                      "confidence": round(confidence, 3),
+                     "facts": plan_facts(plan),
                      "booking": {
                          "present": [{"key": d.key, "label": d.label} for d in plan.present],
                          "missing": [{"key": d.key, "label": d.label} for d in plan.missing],
                          "referred": (plan.referred or {}).get("reference"),
                      }})
+
+    elif intent == "fare_question":
+        fare = fare_quote(message, load_fares())
+        trace("fare", route=fare["route"], car=fare["car"], amount=fare["amount"])
+        emit_record({"phase": "clerk", "intent": intent,
+                     "confidence": round(confidence, 3),
+                     "facts": fare_facts(fare, load_fares()),
+                     "fare": fare})
+
+    elif intent == "driver_status" and flight_numbers(message):
+        # A flight number and today's date can identify the booking without a
+        # reference. Exactly one match, or no booking at all.
+        booking = find_by_flight(message, bookings, now.date())
+        trace("flight", numbers=[" ".join(f) for f in flight_numbers(message)],
+              today=str(now.date()), found=(booking or {}).get("reference"))
+        emit_record({"phase": "clerk", "intent": intent,
+                     "confidence": round(confidence, 3),
+                     "facts": booking_facts(booking),
+                     "found": booking is not None,
+                     "via": "flight"})
+
     else:
         agents = build_agents(llm, holder)
         lookup = clerk_task(agents["clerk"], message)
         trace("agent", role="Booking clerk", status="started")
         Crew(agents=[agents["clerk"]], tasks=[lookup], process=Process.sequential,
              verbose=False).kickoff()
-        facts = holder.get("facts") or booking_facts(None)
+        found_facts = holder.get("facts") or booking_facts(None)
+        booking = re_find_reference(message, bookings) if found_facts != NO_BOOKING else None
+        if booking is None and found_facts != NO_BOOKING:
+            # The tool may have matched on phone; recover which booking it was.
+            booking = next(
+                (b for b in bookings if booking_facts(b) == found_facts), None
+            )
         trace("agent", role="Booking clerk", status="done",
-              found=facts != NO_BOOKING)
-        emit_record({"phase": "clerk", "facts": facts, "intent": intent,
-                     "confidence": round(confidence, 3)})
+              found=booking is not None)
+
+        # Privacy: a booking is only revealed to someone who proved they are
+        # that passenger. A reference alone is not proof.
+        if booking is not None:
+            verified = phone_matches_booking(message, booking)
+            if not verified:
+                trace("privacy", reference=booking.get("reference"), verified=False)
+        emit_record({"phase": "clerk", "intent": intent,
+                     "confidence": round(confidence, 3),
+                     "facts": found_facts if booking is None or verified
+                     else verify_reference(message, booking)["facts"],
+                     "found": booking is not None,
+                     "verified": verified})
+
+    # A pickup that has not happened yet must not be apologised for.
+    if intent == "complaint" and booking is not None:
+        pickup_ahead = pickup_still_ahead(booking, now)
+
+    result = analyse(intent, message, booking, verified, plan, fare, pickup_ahead, now)
+    result["plan"] = plan
+    result["booking"] = booking
+    result["intent"] = intent
+    facts = result["facts"]
 
     # 3. Writer and checker, up to MAX_ROUNDS.
     rounds: list[dict] = []
@@ -762,14 +1368,26 @@ def main() -> int:
     reply: str | None = None
     for round_no in range(1, MAX_ROUNDS + 1):
         trace("round", round=round_no, of=MAX_ROUNDS, status="started")
-        draft, verdict = run_round(llm, message, intent, facts, holder,
-                                   round_no, previous, feedback, plan)
+        draft, verdict = run_round(llm, message, intent, result, holder,
+                                   round_no, previous, feedback)
         model_passed, model_reason = checks.parse_verdict(verdict)
         code_checks = checks.check_reply(draft, facts)
+        code_checks += checks.check_wording(draft, message, facts)
         if plan is not None:
             code_checks += checks.check_booking_reply(
                 draft, [d.label for d in plan.missing]
             )
+        if intent == "fare_question" and fare is not None:
+            quoted = (
+                [Decimal(fare["amount"])] if fare.get("amount") is not None else []
+            )
+            code_checks += checks.check_fare_reply(
+                draft, quoted,
+                confirmed_lines=bool(quoted),
+                offered_quote=not quoted,
+            )
+        if pickup_ahead is True:
+            code_checks += checks.check_no_missed_pickup(draft)
         code_passed = all(c.ok for c in code_checks)
         passed = model_passed and code_passed
 
@@ -800,7 +1418,7 @@ def main() -> int:
             c.label for c in code_checks if not c.ok
         )
 
-    emit_record({
+    return finish({
         "outcome": "pass" if reply is not None else "staff decides",
         "reason": (
             "the checker passed the draft and the code checks agreed"
@@ -814,9 +1432,7 @@ def main() -> int:
         "rounds": [
             {k: v for k, v in r.items() if k != "draft"} for r in rounds
         ],
-        "seconds": round(time.monotonic() - started, 1),
-    })
-    return 0
+    }, intent, routed.urgency)
 
 
 if __name__ == "__main__":
