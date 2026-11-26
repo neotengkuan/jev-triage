@@ -1,0 +1,57 @@
+[
+  {
+    "id": "m01",
+    "label": "Booking by reference",
+    "message": "Hi, this is Tan Wei Ming. I'd like to book the airport pickup for NYL-8842 this Friday morning, seven-seater please."
+  },
+  {
+    "id": "m02",
+    "label": "Change by phone (one active match)",
+    "message": "Hello, this is Priya. Can you move my pick-up on Sunday night half an hour later? My number is 8456 7788."
+  },
+  {
+    "id": "m03",
+    "label": "Fare question",
+    "message": "How much will it cost from Changi Terminal 3 to Marina Bay Sands in an Alphard on a Friday morning?"
+  },
+  {
+    "id": "m04",
+    "label": "Complaint about a late driver",
+    "message": "My driver was meant to collect me at Raffles Hotel at 7pm for booking NYL-5218 and nobody has turned up. This is unacceptable, I want to complain."
+  },
+  {
+    "id": "m05",
+    "label": "Lost item",
+    "message": "I think I left my blue umbrella in the car after my ride on Monday. Is there any way to get it back?"
+  },
+  {
+    "id": "m06",
+    "label": "Driver status",
+    "message": "My flight SQ 12 lands at 5am on Monday. Where is the driver and how do I find him at Terminal 3?"
+  },
+  {
+    "id": "m07",
+    "label": "Other: thanks",
+    "message": "Just wanted to say thank you to the driver who took my parents to the airport last week. Very professional."
+  },
+  {
+    "id": "m08",
+    "label": "Phone matching two active bookings",
+    "message": "Hi, it's Daniel. I need to change my pickup on Friday evening. You can reach me on 9087 1122."
+  },
+  {
+    "id": "m09",
+    "label": "Mixed intent (router should flag)",
+    "message": "Can I ask something about my ride and also the price, and I left a bag?"
+  },
+  {
+    "id": "m10",
+    "label": "Unknown reference",
+    "message": "Can you check the booking for NYL-0000? I want to know what time the car is coming."
+  },
+  {
+    "id": "m11",
+    "label": "One-word reply (router should flag)",
+    "message": "Yes"
+  }
+]

@@ -524,6 +524,9 @@ CREW_PAGE = HERE / "crew.html"
 CREW_PINNED_VERSION = "1.15.44"
 CREW_MAX_MESSAGE_CHARS = 2000
 
+# Mirrors triage.MAX_ROUNDS; the Crew page's config reports it.
+TRIAGE_PINNED_MAX_ROUNDS = 3
+
 # crewai loads a lot of modules on a cold start, then makes two model calls.
 # Five minutes is generous for that and still bounds a hung run.
 CREW_MAX_RUN_SECONDS = 300
@@ -762,3 +765,306 @@ async def _crew_stream(message: str) -> AsyncIterator[str]:
 def crew_page() -> HTMLResponse:
     """The Crew page."""
     return HTMLResponse(CREW_PAGE.read_text(encoding="utf-8"))
+
+
+# --------------------------------------------------------------------------
+# Triage crew — Jev routes, a clerk/ writer/ checker crew drafts, nothing sends.
+# The crew lives in triage.py; this section runs it and forwards its output.
+# --------------------------------------------------------------------------
+
+TRIAGE_SCRIPT = HERE / "triage.py"
+TRIAGE_PAGE = HERE / "triage.html"
+TRIAGE_MESSAGES = HERE / "data" / "messages.json"
+
+TRIAGE_MAX_RUN_SECONDS = 420
+TRIAGE_MAX_MESSAGE_CHARS = 2000
+TRIAGE_ROUTER_MIN_CONFIDENCE = 0.8
+
+_triage_busy = False
+_triage_limiter = fanout.RateLimiter(limit=20, window_seconds=3600.0)
+
+
+class TriageConfig(BaseModel):
+    llm_configured: bool = Field(
+        description="Whether an LLM endpoint and key are present in the environment."
+    )
+    jev_configured: bool = Field(
+        description="Whether TYPESAFE_API_KEY is set, so the router can ask Jev."
+    )
+    llm_source: str | None = Field(default=None, description="Which variable set supplied the LLM.")
+    model: str | None = Field(default=None, description="The model the crew's agents call.")
+    crewai_version: str | None = Field(
+        default=None, description="The installed crewai version, or null when absent."
+    )
+    pinned_version: str = Field(description="The crewai version this app pins.")
+    router_min_confidence: float = Field(
+        description="Below this Jev confidence the crew stops and staff decide."
+    )
+    max_rounds: int = Field(description="Most writer/ checker rounds in one run.")
+    max_message_chars: int = Field(description="Longest message the page accepts.")
+    runs_per_hour: int = Field(description="Hard cap on runs in any hour.")
+    runs_remaining: int = Field(description="Runs still allowed in the current hour.")
+    reset_in_seconds: int = Field(
+        description="Seconds until the oldest run leaves the window (0 when empty)."
+    )
+    busy: bool = Field(description="Whether a run is in progress right now.")
+    sample_messages: list[dict[str, str]] = Field(
+        description="The made-up sample messages, for the page's picker."
+    )
+
+
+@app.get("/api/triage/config", response_model=TriageConfig, tags=["triage-crew"])
+def triage_config() -> TriageConfig:
+    """What the Triage-crew page needs to draw itself. Carries no secret."""
+    settings = fanout.llm_settings()
+    remaining, reset_in = _triage_limiter.status()
+    try:
+        samples = json.loads(TRIAGE_MESSAGES.read_text(encoding="utf-8"))
+        samples = [
+            {"id": str(m.get("id", "")), "label": str(m.get("label", "")),
+             "message": str(m.get("message", ""))}
+            for m in samples if isinstance(m, dict) and m.get("message")
+        ]
+    except (OSError, ValueError):
+        samples = []
+    return TriageConfig(
+        llm_configured=settings is not None,
+        jev_configured=bool(os.environ.get(API_KEY_ENV, "").strip()),
+        llm_source=settings.source if settings else None,
+        model=settings.model if settings else None,
+        crewai_version=_crewai_version(),
+        pinned_version=CREW_PINNED_VERSION,
+        router_min_confidence=TRIAGE_ROUTER_MIN_CONFIDENCE,
+        max_rounds=TRIAGE_PINNED_MAX_ROUNDS,
+        max_message_chars=TRIAGE_MAX_MESSAGE_CHARS,
+        runs_per_hour=_triage_limiter.limit,
+        runs_remaining=remaining,
+        reset_in_seconds=int(reset_in),
+        busy=_triage_busy,
+        sample_messages=samples,
+    )
+
+
+class TriageRunRequest(BaseModel):
+    message: str | None = Field(
+        default=None,
+        max_length=TRIAGE_MAX_MESSAGE_CHARS,
+        description="The customer message. Omit it with `sample_id` to use a sample.",
+    )
+    sample_id: str | None = Field(
+        default=None,
+        max_length=40,
+        description="Run one of the sample messages from data/messages.json.",
+    )
+
+
+@app.post("/api/triage/runs", tags=["triage-crew"])
+def triage_run(req: TriageRunRequest) -> StreamingResponse:
+    """Run the triage crew on one message and stream its trace as SSE.
+
+    Frames: `trace` (route, agent, tool, round events — each carries its round
+    number where one applies), `record` (the clerk's facts, then each round's
+    draft and checks, then the final outcome), `line`/`stderr` for anything the
+    crew prints that is not one of those, `exit`, and `error`.
+    """
+    global _triage_busy
+
+    message = (req.message or "").strip()
+    if req.sample_id:
+        message = _sample_message(req.sample_id) or message
+    if not message:
+        raise HTTPException(
+            status_code=422,
+            detail="Give a message, or a sample_id from /api/triage/config.",
+        )
+    if fanout.llm_settings() is None:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "No LLM is configured. Set LLM_BASE_URL and LLM_API_KEY (and "
+                "optionally LLM_MODEL), or ANTHROPIC_BASE_URL and "
+                "ANTHROPIC_AUTH_TOKEN, for this environment."
+            ),
+        )
+    if not os.environ.get(API_KEY_ENV, "").strip():
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                f"{API_KEY_ENV} is not set, so the router cannot ask Jev which "
+                "intent the message is. Set it on the app's Settings page."
+            ),
+        )
+    if _crewai_version() is None:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "crewai is not installed in this environment. The app requires "
+                f"crewai=={CREW_PINNED_VERSION}; check the deploy requirements."
+            ),
+        )
+    if _triage_busy:
+        raise HTTPException(
+            status_code=409,
+            detail="A triage run is already in progress. Wait for it to finish.",
+        )
+    acquired, wait_seconds = _triage_limiter.try_acquire()
+    if not acquired:
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                f"The hourly limit of {_triage_limiter.limit} triage runs is used "
+                f"up. Try again in {int(wait_seconds) + 1} seconds."
+            ),
+            headers={"Retry-After": str(int(wait_seconds) + 1)},
+        )
+    _triage_busy = True
+
+    return StreamingResponse(
+        _triage_stream(message),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+def _sample_message(sample_id: str) -> str | None:
+    try:
+        for item in json.loads(TRIAGE_MESSAGES.read_text(encoding="utf-8")):
+            if isinstance(item, dict) and item.get("id") == sample_id:
+                return str(item.get("message", ""))
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+async def _triage_stream(message: str) -> AsyncIterator[str]:
+    """Run triage.py and forward its stdout/stderr, exactly as _crew_stream does.
+
+    Its stdout lines that are JSON objects with a `type` of `trace` or `record`
+    are forwarded as-is, so the page gets the structured trace; everything else
+    is forwarded as a `line`.
+    """
+    global _triage_busy
+    env = dict(os.environ)
+    started = time.monotonic()
+    queue: asyncio.Queue[str | None] = asyncio.Queue()
+    timed_out = False
+    proc: asyncio.subprocess.Process | None = None
+
+    try:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-u",
+                str(TRIAGE_SCRIPT),
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+                cwd=str(HERE),
+                start_new_session=True,
+            )
+        except OSError as exc:
+            yield _frame("error", message=f"could not start the triage crew: {exc}")
+            return
+
+        assert proc.stdin is not None
+        proc.stdin.write(message.encode("utf-8"))
+        await proc.stdin.drain()
+        proc.stdin.close()
+
+        assert proc.stdout is not None and proc.stderr is not None
+
+        async def read_stream(stream: asyncio.StreamReader, kind: str) -> None:
+            pending = ""
+            while True:
+                remaining = started + TRIAGE_MAX_RUN_SECONDS - time.monotonic()
+                if remaining <= 0:
+                    return
+                try:
+                    chunk = await asyncio.wait_for(stream.read(65536), remaining)
+                except asyncio.TimeoutError:
+                    return
+                if not chunk:
+                    break
+                pending += chunk.decode("utf-8", "replace")
+                while "\n" in pending:
+                    line, _, pending = pending.partition("\n")
+                    await queue.put(_structured_or_line(kind, _clean(line)))
+                while len(pending) > MAX_LINE_CHARS:
+                    piece, pending = pending[:MAX_LINE_CHARS], pending[MAX_LINE_CHARS:]
+                    await queue.put(_frame(kind, text=_clean(piece)))
+            if pending:
+                await queue.put(_structured_or_line(kind, _clean(pending)))
+
+        async def read_all() -> None:
+            try:
+                await asyncio.gather(
+                    read_stream(proc.stdout, "line"),
+                    read_stream(proc.stderr, "stderr"),
+                )
+            finally:
+                await queue.put(None)
+
+        pumps = [asyncio.create_task(read_all())]
+        try:
+            while True:
+                frame = await queue.get()
+                if frame is None:
+                    break
+                yield frame
+
+            remaining = started + TRIAGE_MAX_RUN_SECONDS - time.monotonic()
+            try:
+                if remaining <= 0:
+                    raise asyncio.TimeoutError
+                await asyncio.wait_for(proc.wait(), remaining)
+            except asyncio.TimeoutError:
+                timed_out = True
+                _kill(proc)
+                await proc.wait()
+        finally:
+            for task in pumps:
+                task.cancel()
+            await asyncio.gather(*pumps, return_exceptions=True)
+
+        elapsed = round(time.monotonic() - started, 1)
+        if timed_out:
+            yield _frame(
+                "error",
+                message=(
+                    f"Stopped after {TRIAGE_MAX_RUN_SECONDS}s. The crew may be slow "
+                    "or the model unreachable; the trace above is what arrived."
+                ),
+            )
+        yield _frame("exit", exit_code=proc.returncode, elapsed_seconds=elapsed,
+                     timed_out=timed_out)
+    finally:
+        if proc is not None and proc.returncode is None:
+            _kill(proc)
+            try:
+                await proc.wait()
+            except Exception:  # noqa: BLE001 - best effort on cancel
+                pass
+        _triage_busy = False
+
+
+def _structured_or_line(kind: str, text: str) -> str:
+    """A trace/record line is forwarded as JSON; anything else as a plain line."""
+    if kind == "line" and text.startswith("{"):
+        try:
+            payload = json.loads(text)
+        except ValueError:
+            payload = None
+        if isinstance(payload, dict) and payload.get("type") in ("trace", "record"):
+            return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+    return _frame(kind, text=text)
+
+
+@app.get("/triage-crew", response_class=HTMLResponse, include_in_schema=False)
+def triage_crew_page() -> HTMLResponse:
+    """The Triage-crew page."""
+    return HTMLResponse(TRIAGE_PAGE.read_text(encoding="utf-8"))

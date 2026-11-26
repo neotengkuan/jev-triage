@@ -59,6 +59,38 @@ the reader types, with the crew's verbose console output streamed line by line.
   every verbose run traces to telemetry.crewai.com and checks PyPI.
 - 20 runs per rolling hour, one at a time, same `RateLimiter` as Fan-out.
 
+## Triage Crew page (`/triage-crew`)
+
+The full pipeline, also in `backend/triage.py` (run as a subprocess, message on
+stdin, same as `crew.py`), with pure logic split out so it is testable:
+
+| Piece | Where |
+|---|---|
+| Booking lookup, `booking_facts()`, the round loop | `triage.py` |
+| Word/phone/price/date checks, `parse_verdict()` | `checks.py` |
+| Sample data (made up — no real customers) | `data/bookings.json`, `data/messages.json` |
+
+- **Routing uses the real script.** `triage.route()` imports `limo_jev` and calls
+  `ask_jev` — the audited file is not reimplemented. Below
+  `ROUTER_MIN_CONFIDENCE` (0.8) the run stops before any drafting: `staff decides`.
+  The threshold is per-intent confidence, not the crew's own reading.
+- **The clerk's facts come from the tool, not the agent's prose.** `clerk_tool()`
+  records exactly what the lookup returned; the writer and the code checks use that
+  string. A model restating the facts in its own words cannot add a detail.
+- **The code checks win.** `checks.check_reply()` re-runs every rule on every draft.
+  A round passes only when the checker agent says PASS **and** the code agrees, so
+  a checker that rubber-stamps a bad draft does not get a reply shipped.
+  `parse_verdict()` treats an unreadable verdict as FAIL.
+- **Per-task answers** come from `Task.output`, with an event-listener fallback
+  (`_captured_outputs`) for when it is unset. One fresh `Crew` per round: hand-built
+  tasks carry the previous draft and the checker's reason into the next round.
+- The page's frame contract: `trace` (route/agent/tool/round, `round` numbered) and
+  `record` (clerk facts, then each round's draft + checks, then the outcome).
+  `main._structured_or_line` decides what is structured and what is a plain line.
+- Tests: `tests/test_triage_crew.py` — the lookup's reference-then-phone rules
+  (including the ambiguous-phone refusal), all four checks, the verdict parser,
+  and the SSE surface. No test calls a model or Jev.
+
 <!-- BEGIN substrait-app contract (v7) — managed by the substrait plugin (link/deploy); edits inside this block are overwritten on update. Delete the whole block to opt out. -->
 ## Substrait deployment
 
