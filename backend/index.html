@@ -41,6 +41,9 @@
   h1 { margin: 0; font-size: 19px; font-weight: 650; letter-spacing: -0.01em; }
   h1 span { color: var(--accent); }
   header p { margin: 0; color: var(--muted); font-size: 13px; }
+  header nav { margin-left: auto; font-size: 13px; }
+  header nav a { color: var(--muted); text-decoration: none; border-bottom: 1px solid var(--panel-edge); }
+  header nav a:hover { color: var(--text); }
   main {
     flex: 1;
     display: flex;
@@ -175,6 +178,7 @@
 <header>
   <h1><span>●</span> Jev Triage</h1>
   <p id="subtitle">Runs the Nanyang Limousine traffic-light script and streams its output.</p>
+  <nav><a href="/fanout">Fan-out →</a></nav>
 </header>
 
 <main>

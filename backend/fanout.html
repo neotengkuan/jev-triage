@@ -1,0 +1,503 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fan-out — Jev Triage</title>
+<style>
+  :root {
+    --bg: #0e1116;
+    --panel: #161b22;
+    --panel-edge: #242c37;
+    --text: #e6edf3;
+    --muted: #8b97a6;
+    --faint: #5c6875;
+    --accent: #e8632a;
+    --accent-ink: #150a05;
+    --ok: #3fb950;
+    --warn: #d29922;
+    --err: #f85149;
+    --seq: #79c0ff;
+    --par: #d2a8ff;
+    --mono: ui-monospace, "SF Mono", "Cascadia Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 15px/1.5 var(--sans);
+  }
+  header {
+    padding: 18px 24px 14px;
+    border-bottom: 1px solid var(--panel-edge);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 6px 16px;
+  }
+  h1 { margin: 0; font-size: 19px; font-weight: 650; letter-spacing: -0.01em; }
+  h1 span { color: var(--accent); }
+  header p { margin: 0; color: var(--muted); font-size: 13px; }
+  header nav { margin-left: auto; font-size: 13px; }
+  header nav a { color: var(--muted); text-decoration: none; border-bottom: 1px solid var(--panel-edge); }
+  header nav a:hover { color: var(--text); }
+  main { padding: 18px 24px 26px; max-width: 1400px; margin: 0 auto; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  button {
+    font: inherit;
+    font-weight: 600;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    padding: 9px 16px;
+    cursor: pointer;
+    transition: filter .12s, background .12s;
+  }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  button:not(:disabled):hover { filter: brightness(1.1); }
+  .primary { background: var(--accent); color: var(--accent-ink); }
+  .hint { color: var(--faint); font-size: 12.5px; }
+  .banner {
+    display: none;
+    border-radius: 8px;
+    padding: 10px 14px;
+    font-size: 13.5px;
+    border: 1px solid;
+    margin-bottom: 14px;
+  }
+  .banner.show { display: block; }
+  .banner.warn { background: #2b2110; border-color: #5c4413; color: #f0c674; }
+  .banner.err { background: #2d1417; border-color: #5d1a1f; color: #ffb3ab; }
+
+  .booking {
+    border: 1px solid var(--panel-edge);
+    border-radius: 10px;
+    background: var(--panel);
+    padding: 12px 16px;
+    margin: 16px 0;
+  }
+  .booking h2 { margin: 0 0 8px; font-size: 12px; text-transform: uppercase;
+                letter-spacing: .07em; color: var(--faint); font-weight: 650; }
+  .booking dl { margin: 0; display: grid; grid-template-columns: max-content 1fr;
+                gap: 3px 14px; font-size: 13.5px; }
+  .booking dt { color: var(--muted); }
+  .booking dd { margin: 0; font-family: var(--mono); font-size: 12.5px; }
+
+  .stats {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 10px;
+    margin: 14px 0;
+  }
+  .stat {
+    border: 1px solid var(--panel-edge);
+    border-radius: 10px;
+    background: var(--panel);
+    padding: 11px 14px;
+  }
+  .stat .k { color: var(--faint); font-size: 11.5px; text-transform: uppercase;
+             letter-spacing: .06em; }
+  .stat .v { font-size: 22px; font-weight: 650; font-variant-numeric: tabular-nums;
+             font-family: var(--mono); margin-top: 1px; }
+  .stat .s { color: var(--muted); font-size: 12px; }
+  .stat.seq .v { color: var(--seq); }
+  .stat.par .v { color: var(--par); }
+
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 6px; }
+  @media (max-width: 860px) { .grid { grid-template-columns: 1fr; } }
+
+  .col { border: 1px solid var(--panel-edge); border-radius: 10px;
+         background: #0a0d12; overflow: hidden; }
+  .col > .head {
+    display: flex; align-items: baseline; gap: 10px;
+    padding: 9px 14px; background: var(--panel);
+    border-bottom: 1px solid var(--panel-edge);
+  }
+  .col > .head .name { font-weight: 650; font-size: 13.5px; }
+  .col > .head .clock { font-family: var(--mono); font-size: 13px;
+                        font-variant-numeric: tabular-nums; margin-left: auto; }
+  .col.seq > .head { border-top: 2px solid var(--seq); }
+  .col.par > .head { border-top: 2px solid var(--par); }
+  .col.seq > .head .clock { color: var(--seq); }
+  .col.par > .head .clock { color: var(--par); }
+  .col > .head .tock { color: var(--muted); font-size: 12px; }
+  .jobs { padding: 6px; display: flex; flex-direction: column; gap: 6px; }
+
+  .job {
+    border: 1px solid var(--panel-edge);
+    border-radius: 8px;
+    padding: 9px 11px;
+    background: var(--panel);
+  }
+  .job.pending { border-style: dashed; background: transparent; }
+  .job.pending .title { color: var(--faint); }
+  .job .top { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+  .job .title { font-weight: 600; font-size: 13px; }
+  .job .rule { color: var(--faint); font-size: 11.5px; }
+  .job .ms { margin-left: auto; font-family: var(--mono); font-size: 11.5px;
+             color: var(--muted); font-variant-numeric: tabular-nums; }
+  .job .out {
+    margin: 7px 0 0;
+    font: 12.5px/1.5 var(--mono);
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: #d5dde6;
+  }
+  .job .err { margin: 7px 0 0; color: #ffb3ab; font: 12.5px/1.5 var(--mono); }
+  .job.pending .out { color: var(--faint); font-family: var(--sans); font-style: italic; }
+  .chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; }
+  .chip {
+    font: 11px/1 var(--mono);
+    padding: 4px 7px;
+    border-radius: 5px;
+    border: 1px solid;
+    white-space: nowrap;
+  }
+  .chip.ok { color: #7ee787; border-color: #1c4029; background: #0d1d13; }
+  .chip.bad { color: #ffb3ab; border-color: #5d1a1f; background: #2d1417; }
+
+  .caret { display: inline-block; width: 6px; height: 12px; vertical-align: -2px;
+           background: var(--accent); animation: blink 1s steps(1) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+  .empty { color: var(--faint); font-style: italic; padding: 10px 12px; font-size: 13px; }
+  footer { color: var(--faint); font-size: 12px; margin-top: 18px; }
+  footer code { color: var(--muted); }
+  @media (max-width: 640px) { header, main { padding-left: 16px; padding-right: 16px; } }
+</style>
+</head>
+<body>
+<header>
+  <h1><span>●</span> Fan-out</h1>
+  <p>Four independent copy jobs from one booking — run one by one, then all at once.</p>
+  <nav><a href="/">← Jev Triage</a></nav>
+</header>
+
+<main>
+  <div id="banner" class="banner"></div>
+
+  <div class="row">
+    <button id="run" class="primary">Run both passes</button>
+    <span class="hint" id="quota">Loading…</span>
+  </div>
+
+  <section class="booking">
+    <h2>Sample booking (made up — no real customer)</h2>
+    <dl id="booking"></dl>
+  </section>
+
+  <div class="stats">
+    <div class="stat seq"><div class="k">Sequential</div><div class="v" id="sSeq">—</div><div class="s" id="sSeqTok">&nbsp;</div></div>
+    <div class="stat par"><div class="k">Parallel</div><div class="v" id="sPar">—</div><div class="s" id="sParTok">&nbsp;</div></div>
+    <div class="stat"><div class="k">Speed-up</div><div class="v" id="sSpeed">—</div><div class="s">sequential ÷ parallel</div></div>
+    <div class="stat"><div class="k">Total tokens</div><div class="v" id="sTok">—</div><div class="s">both passes, 8 calls</div></div>
+  </div>
+
+  <div class="grid">
+    <section class="col seq">
+      <div class="head">
+        <span class="name">One by one</span>
+        <span class="clock" id="clockSeq">—</span>
+        <span class="tock" id="tokSeq"></span>
+      </div>
+      <div class="jobs" id="jobsSeq"></div>
+    </section>
+    <section class="col par">
+      <div class="head">
+        <span class="name">All at once</span>
+        <span class="clock" id="clockPar">—</span>
+        <span class="tock" id="tokPar"></span>
+      </div>
+      <div class="jobs" id="jobsPar"></div>
+    </section>
+  </div>
+
+  <footer>
+    Each job is one model call; the checks after it (length, invented phone, invented price)
+    run in code, not in the model. The booking never changes.
+    <span id="modelNote"></span>
+  </footer>
+</main>
+
+<script>
+(() => {
+  "use strict";
+
+  const $ = (id) => document.getElementById(id);
+  const runBtn = $("run");
+  const banner = $("banner");
+  const quota = $("quota");
+
+  let cfg = null;
+  let running = false;
+  let tickTimer = null;
+  let stopClockFn = () => {};
+
+  function showBanner(kind, text) {
+    banner.className = "banner show " + kind;
+    banner.textContent = text;
+  }
+  function hideBanner() { banner.className = "banner"; banner.textContent = ""; }
+
+  function setRunning(value) {
+    running = value;
+    runBtn.disabled = value || !cfg || !cfg.llm_configured || cfg.runs_remaining <= 0;
+    runBtn.textContent = value ? "Running…" : "Run both passes";
+  }
+
+  function drawBooking(booking) {
+    if (!booking) return;
+    const labels = {
+      reference: "Booking reference", passenger: "Passenger", pickup_time: "Pickup time",
+      flight_number: "Flight", pickup_address: "Pickup", dropoff_address: "Drop-off",
+      car_type: "Car",
+    };
+    const dl = $("booking");
+    dl.replaceChildren();
+    for (const [key, label] of Object.entries(labels)) {
+      if (!(key in booking)) continue;
+      const dt = document.createElement("dt");
+      dt.textContent = label;
+      const dd = document.createElement("dd");
+      dd.textContent = booking[key];
+      dl.append(dt, dd);
+    }
+  }
+
+  // Each column starts with four dashed placeholder cards, so the reader sees
+  // the same four jobs on both sides before anything runs.
+  function resetJobs() {
+    for (const [el, cls] of [[$("jobsSeq"), "seq"], [$("jobsPar"), "par"]]) {
+      el.replaceChildren();
+      for (const job of cfg.jobs) {
+        const card = document.createElement("article");
+        card.className = "job pending";
+        card.dataset.job = job.key;
+        const top = document.createElement("div");
+        top.className = "top";
+        const title = document.createElement("span");
+        title.className = "title";
+        title.textContent = job.title;
+        const rule = document.createElement("span");
+        rule.className = "rule";
+        rule.textContent = job.rule;
+        top.append(title, rule);
+        const out = document.createElement("p");
+        out.className = "out";
+        out.textContent = "Waiting…";
+        card.append(top, out);
+        el.append(card);
+      }
+    }
+    $("clockSeq").textContent = "—";
+    $("clockPar").textContent = "—";
+    $("tokSeq").textContent = "";
+    $("tokPar").textContent = "";
+    $("sSeq").textContent = $("sPar").textContent = "—";
+    $("sSpeed").textContent = $("sTok").textContent = "—";
+    $("sSeqTok").innerHTML = $("sParTok").innerHTML = "&nbsp;";
+  }
+
+  function card(phase, key) {
+    const root = phase === "sequential" ? $("jobsSeq") : $("jobsPar");
+    return root.querySelector('[data-job="' + key + '"]');
+  }
+
+  function renderJob(evt) {
+    const el = card(evt.phase, evt.job);
+    if (!el) return;
+    el.className = "job";
+    el.replaceChildren();
+
+    const top = document.createElement("div");
+    top.className = "top";
+    const title = document.createElement("span");
+    title.className = "title";
+    title.textContent = evt.title;
+    const rule = document.createElement("span");
+    rule.className = "rule";
+    rule.textContent = (cfg.jobs.find((j) => j.key === evt.job) || {}).rule || "";
+    const ms = document.createElement("span");
+    ms.className = "ms";
+    ms.textContent = (evt.elapsed_ms / 1000).toFixed(2) + "s · " + evt.tokens.total + " tok";
+    top.append(title, rule, ms);
+    el.append(top);
+
+    if (evt.error) {
+      const err = document.createElement("p");
+      err.className = "err";
+      err.textContent = "✕ " + evt.error;
+      el.append(err);
+      return;
+    }
+
+    const out = document.createElement("p");
+    out.className = "out";
+    out.textContent = evt.output;
+    el.append(out);
+
+    const chips = document.createElement("div");
+    chips.className = "chips";
+    for (const c of evt.checks) {
+      const chip = document.createElement("span");
+      chip.className = "chip " + (c.ok ? "ok" : "bad");
+      chip.textContent = (c.ok ? "✓ " : "✕ ") + c.label;
+      chip.title = c.detail;
+      chips.append(chip);
+    }
+    el.append(chips);
+  }
+
+  // The stopwatch on screen is the browser's, started when a phase event
+  // arrives. The server's own elapsed_seconds replaces it when the pass ends;
+  // the two agree to within the network hop.
+  function startClock(phase) {
+    const started = performance.now();
+    const clock = phase === "sequential" ? $("clockSeq") : $("clockPar");
+    clock.textContent = "0.00s";
+    stopClock();
+    tickTimer = setInterval(() => {
+      clock.textContent = ((performance.now() - started) / 1000).toFixed(2) + "s";
+    }, 50);
+  }
+
+  function stopClock() {
+    if (tickTimer !== null) { clearInterval(tickTimer); tickTimer = null; }
+  }
+
+  function renderPhaseResult(evt) {
+    stopClock();
+    if (evt.phase === "sequential") {
+      $("clockSeq").textContent = evt.elapsed_seconds.toFixed(2) + "s";
+      $("tokSeq").textContent = evt.total_tokens + " tokens";
+      $("sSeq").textContent = evt.elapsed_seconds.toFixed(2) + "s";
+      $("sSeqTok").textContent = evt.total_tokens + " tokens";
+    } else {
+      $("clockPar").textContent = evt.elapsed_seconds.toFixed(2) + "s";
+      $("tokPar").textContent = evt.total_tokens + " tokens";
+      $("sPar").textContent = evt.elapsed_seconds.toFixed(2) + "s";
+      $("sParTok").textContent = evt.total_tokens + " tokens";
+    }
+  }
+
+  function renderDone(evt) {
+    stopClock();
+    $("sSpeed").textContent = evt.speedup != null ? evt.speedup.toFixed(2) + "×" : "—";
+    $("sTok").textContent = evt.total_tokens.toLocaleString();
+    if (!evt.all_checks_passed) {
+      showBanner("warn",
+        "At least one output failed a check. The output is shown as written; the failing chip says why.");
+    }
+    refreshQuota();
+  }
+
+  async function loadConfig() {
+    try {
+      const r = await fetch("/api/fanout/config", { cache: "no-store" });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      cfg = await r.json();
+    } catch (err) {
+      showBanner("err", "Could not reach the backend (" + err.message + "). Reload the page.");
+      runBtn.disabled = true;
+      quota.textContent = "";
+      return;
+    }
+    drawBooking(cfg.sample_booking);
+    if (cfg.model) {
+      $("modelNote").textContent = " Model: " + cfg.model + ".";
+    }
+    resetJobs();
+    if (!cfg.llm_configured) {
+      showBanner("warn",
+        "No LLM is configured for this environment, so the jobs have nothing to call. " +
+        "Set LLM_BASE_URL and LLM_API_KEY (or the ANTHROPIC_* gateway variables), then reload.");
+      quota.textContent = "";
+      setRunning(false);
+      runBtn.disabled = true;
+      return;
+    }
+    refreshQuota();
+    setRunning(false);
+  }
+
+  function refreshQuota() {
+    fetch("/api/fanout/config", { cache: "no-store" })
+      .then((r) => r.json())
+      .then((c) => {
+        cfg = c;
+        const left = c.runs_remaining;
+        quota.textContent = left > 0
+          ? left + " of " + c.runs_per_hour + " runs left this hour"
+          : "Hourly limit reached — try again in " + Math.ceil(c.reset_in_seconds / 60) + " min";
+        setRunning(running);
+      })
+      .catch(() => { /* the page keeps working with the old numbers */ });
+  }
+
+  runBtn.addEventListener("click", async () => {
+    if (running) return;
+    hideBanner();
+    resetJobs();
+    setRunning(true);
+
+    try {
+      const resp = await fetch("/api/fanout/runs", { method: "POST" });
+      if (!resp.ok) {
+        let detail = "HTTP " + resp.status;
+        try {
+          const j = await resp.json();
+          if (j && j.detail) detail = typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail);
+        } catch (_) { /* keep the status line */ }
+        throw new Error(detail);
+      }
+
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let split;
+        while ((split = buffer.indexOf("\n\n")) !== -1) {
+          const frame = buffer.slice(0, split);
+          buffer = buffer.slice(split + 2);
+          for (const raw of frame.split("\n")) {
+            if (!raw.startsWith("data: ")) continue;
+            let evt;
+            try { evt = JSON.parse(raw.slice(6)); } catch (_) { continue; }
+            switch (evt.type) {
+              case "phase":
+                startClock(evt.phase);
+                break;
+              case "job":
+                renderJob(evt);
+                break;
+              case "phase_result":
+                renderPhaseResult(evt);
+                break;
+              case "done":
+                renderDone(evt);
+                break;
+              case "error":
+                showBanner("err", evt.message);
+                break;
+            }
+          }
+        }
+      }
+    } catch (err) {
+      showBanner("err", err.message);
+    } finally {
+      stopClock();
+      setRunning(false);
+      refreshQuota();
+    }
+  });
+
+  loadConfig();
+})();
+</script>
+</body>
+</html>

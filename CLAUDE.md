@@ -9,6 +9,31 @@ thresholds against the live API. Re-copy it when the original changes.
 The backend runs it with `sys.executable -u` and forwards stdout/stderr to the
 page over SSE; nothing about the triage logic lives in `main.py`.
 
+## Fan-out page (`/fanout`)
+
+A second, independent demo: four copy jobs from one fixed sample booking
+(`fanout.SAMPLE_BOOKING`, made up — no real customer), run twice — one by one,
+then all at once — with both stopwatches, token totals and outputs side by side.
+All of it lives in `backend/fanout.py` (jobs, prompts, checks, runners, rate
+limit); `main.py` only adds the three `/api/fanout/*` routes and `/fanout`.
+
+- Input is fixed by design. The page has no way to type in a real booking.
+- Each job is one `/v1/chat/completions` call. `llm_settings()` prefers
+  `LLM_BASE_URL`/`LLM_API_KEY`/`LLM_MODEL` and falls back to the workspace
+  gateway's `ANTHROPIC_BASE_URL`/`ANTHROPIC_AUTH_TOKEN`/`ANTHROPIC_MODEL`.
+- Checks (length, one line, invented phone, invented price) run in code after
+  each job, never in the model. A failure is shown, not hidden — the output stays
+  on the page and the chip says which check failed.
+- `MAX_TOKENS` is sized for a reasoning model's hidden reasoning, not for the
+  copy. A budget too small for the reasoning returns an empty answer with
+  `finish_reason: "length"`; the error names that as the thing to raise.
+- At most 20 runs per rolling hour, process-wide (`RateLimiter` in `fanout.py`),
+  so a stranger who finds the public URL cannot spend the model quota. One run
+  is both passes — eight calls.
+
+Tests: `.venv/bin/python -m pytest tests -q` (no model is called; a fake LLM
+stands in). `pytest` is not in `requirements.txt` — it is only needed locally.
+
 <!-- BEGIN substrait-app contract (v7) — managed by the substrait plugin (link/deploy); edits inside this block are overwritten on update. Delete the whole block to opt out. -->
 ## Substrait deployment
 

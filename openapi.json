@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Jev Triage",
-    "version": "1.0.0",
-    "description": "Runs the Nanyang Limousine Jev traffic-light script (limo_jev.py) as a subprocess and streams its verbose stdout/stderr to the browser as Server-Sent Events. The script itself, not this API, holds the questions, thresholds and reasons."
+    "version": "1.1.0",
+    "description": "Two demo pages for Nanyang Limousine. The triage page runs the Jev traffic-light script (limo_jev.py) as a subprocess and streams its verbose stdout/stderr as Server-Sent Events. The Fan-out page runs four independent copy jobs from one fixed sample booking twice — one by one, then all at once — and reports both stopwatches and token totals; each output is checked in code for its length limit and for any phone number or price the booking does not contain."
   },
   "paths": {
     "/health": {
@@ -91,10 +91,186 @@
           }
         }
       }
+    },
+    "/api/fanout/config": {
+      "get": {
+        "summary": "What the Fan-out page needs to draw itself: whether an LLM is configured, the hourly run budget, the fixed sample booking and the four jobs. Carries no secret, only a boolean.",
+        "tags": ["fanout"],
+        "responses": {
+          "200": {
+            "description": "Fan-out page configuration.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/FanoutConfig" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/fanout/runs": {
+      "post": {
+        "summary": "Run the four copy jobs sequentially, then in parallel, and stream every job's output, checks, stopwatch and token count as Server-Sent Events.",
+        "tags": ["fanout"],
+        "description": "There is no request body: the booking is the fixed sample. At most one run is in progress at a time, and at most 20 runs are allowed in any rolling hour.",
+        "responses": {
+          "200": {
+            "description": "An open text/event-stream. Each `data:` frame is one JSON object with a `type` field of `phase`, `job`, `phase_result`, `done` or `error`.",
+            "content": {
+              "text/event-stream": {
+                "schema": { "$ref": "#/components/schemas/FanoutEvent" }
+              }
+            }
+          },
+          "409": {
+            "description": "A fan-out run is already in progress.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "429": {
+            "description": "The hourly run budget is used up. The `Retry-After` header says how long to wait.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds until the oldest run leaves the one-hour window.",
+                "schema": { "type": "integer" }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "503": {
+            "description": "No LLM endpoint and key are configured for this environment.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
     "schemas": {
+      "FanoutConfig": {
+        "type": "object",
+        "required": ["llm_configured", "runs_per_hour", "runs_remaining", "reset_in_seconds", "busy", "sample_booking", "jobs"],
+        "properties": {
+          "llm_configured": { "type": "boolean", "description": "Whether an LLM endpoint and key are present in the environment." },
+          "llm_source": { "type": ["string", "null"], "description": "Which variable set supplied the configuration (`LLM_*` or `workspace gateway`)." },
+          "model": { "type": ["string", "null"], "description": "The model the jobs call." },
+          "runs_per_hour": { "type": "integer", "description": "Hard cap on fan-out runs in any rolling hour." },
+          "runs_remaining": { "type": "integer", "description": "Runs still allowed in the current hour." },
+          "reset_in_seconds": { "type": "integer", "description": "Seconds until the oldest run leaves the window (0 when the window is empty)." },
+          "busy": { "type": "boolean", "description": "Whether a run is in progress right now." },
+          "sample_booking": {
+            "type": "object",
+            "description": "The made-up booking the jobs are given. Same keys as the four jobs' prompts.",
+            "additionalProperties": { "type": "string" }
+          },
+          "jobs": {
+            "type": "array",
+            "description": "The four jobs, in the order the sequential pass runs them.",
+            "items": { "$ref": "#/components/schemas/FanoutJob" }
+          }
+        }
+      },
+      "FanoutJob": {
+        "type": "object",
+        "required": ["key", "title", "rule"],
+        "properties": {
+          "key": { "type": "string", "enum": ["whatsapp", "job_sheet", "subject", "summary"] },
+          "title": { "type": "string", "description": "Human-readable job name, as shown on the page." },
+          "rule": { "type": "string", "description": "The job's length limit in words, e.g. `at most 300 characters`." }
+        }
+      },
+      "FanoutCheck": {
+        "type": "object",
+        "required": ["key", "label", "ok"],
+        "properties": {
+          "key": { "type": "string", "enum": ["length", "single_line", "phone", "price"], "description": "Which check this is. `single_line` applies only to the subject line and the staff summary." },
+          "label": { "type": "string", "description": "A short result, e.g. `248/300 characters` or `invented phone: 6123 4567`." },
+          "ok": { "type": "boolean", "description": "Whether the output passed this check." },
+          "detail": { "type": "string", "description": "On live `job` events, what the check requires." }
+        }
+      },
+      "FanoutEvent": {
+        "type": "object",
+        "required": ["type"],
+        "description": "One SSE frame. Fields present depend on `type`.",
+        "properties": {
+          "type": { "type": "string", "enum": ["phase", "job", "phase_result", "done", "error"] },
+          "phase": { "type": "string", "enum": ["sequential", "parallel"], "description": "For `phase`, `job` and `phase_result`: which pass this is about." },
+          "job": { "type": "string", "description": "For `job`: the job's key." },
+          "title": { "type": "string", "description": "For `job`: the job's human-readable name." },
+          "output": { "type": "string", "description": "For `job`: the model's copy, as written, even when a check failed." },
+          "error": { "type": ["string", "null"], "description": "For `job`: why the call failed, when it did. A failed job never stops the others." },
+          "elapsed_ms": { "type": "integer", "description": "For `job`: wall time of that one call." },
+          "tokens": {
+            "type": "object",
+            "description": "For `job`: the call's token usage.",
+            "required": ["prompt", "completion", "total"],
+            "properties": {
+              "prompt": { "type": "integer" },
+              "completion": { "type": "integer" },
+              "total": { "type": "integer" }
+            }
+          },
+          "checks": {
+            "type": "array",
+            "description": "For `job`: the checks run on the output, in order.",
+            "items": { "$ref": "#/components/schemas/FanoutCheck" }
+          },
+          "ok": { "type": "boolean", "description": "For `job`: true when the call succeeded and every check passed." },
+          "elapsed_seconds": { "type": "number", "description": "For `phase_result` and `done`: that pass's stopwatch." },
+          "total_tokens": { "type": "integer", "description": "For `phase_result`: that pass's total tokens. For `done`: both passes together." },
+          "prompt_tokens": { "type": "integer", "description": "For `phase_result`: prompt tokens across the pass's four calls." },
+          "completion_tokens": { "type": "integer", "description": "For `phase_result`: completion tokens across the pass's four calls." },
+          "checks_passed": { "type": "boolean", "description": "For `phase_result`: true when all four jobs succeeded and passed every check." },
+          "sequential": { "$ref": "#/components/schemas/FanoutPhaseResult", "description": "For `done`: the sequential pass." },
+          "parallel": { "$ref": "#/components/schemas/FanoutPhaseResult", "description": "For `done`: the parallel pass." },
+          "all_checks_passed": { "type": "boolean", "description": "For `done`: true only when both passes passed every check." },
+          "speedup": { "type": ["number", "null"], "description": "For `done`: sequential seconds divided by parallel seconds." },
+          "message": { "type": "string", "description": "For `error`: what went wrong." }
+        }
+      },
+      "FanoutPhaseResult": {
+        "type": "object",
+        "required": ["elapsed_seconds", "total_tokens", "prompt_tokens", "completion_tokens", "checks_passed", "jobs"],
+        "properties": {
+          "elapsed_seconds": { "type": "number" },
+          "total_tokens": { "type": "integer" },
+          "prompt_tokens": { "type": "integer" },
+          "completion_tokens": { "type": "integer" },
+          "checks_passed": { "type": "boolean" },
+          "jobs": {
+            "type": "array",
+            "description": "The four jobs in fixed order, with their output, timing, tokens and checks.",
+            "items": {
+              "type": "object",
+              "required": ["job", "title", "output", "elapsed_ms", "tokens", "checks"],
+              "properties": {
+                "job": { "type": "string" },
+                "title": { "type": "string" },
+                "output": { "type": "string" },
+                "error": { "type": ["string", "null"] },
+                "elapsed_ms": { "type": "integer" },
+                "tokens": { "type": "integer" },
+                "checks": {
+                  "type": "array",
+                  "items": { "$ref": "#/components/schemas/FanoutCheck" }
+                }
+              }
+            }
+          }
+        }
+      },
       "Config": {
         "type": "object",
         "required": ["key_configured", "script", "test_case_count", "max_run_seconds", "busy"],

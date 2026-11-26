@@ -25,15 +25,18 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import AsyncIterator, Literal
+from typing import Any, AsyncIterator, Literal
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+import fanout
+
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE / "limo_jev.py"
 PAGE = HERE / "index.html"
+FANOUT_PAGE = HERE / "fanout.html"
 
 API_KEY_ENV = "TYPESAFE_API_KEY"
 
@@ -333,5 +336,175 @@ def _kill(proc: asyncio.subprocess.Process) -> None:
 
 @app.get("/", response_class=HTMLResponse, include_in_schema=False)
 def page() -> HTMLResponse:
-    """The single page. This app ships no frontend container, so it serves /."""
+    """The triage page. This app ships no frontend container, so it serves /."""
     return HTMLResponse(PAGE.read_text(encoding="utf-8"))
+
+
+# --------------------------------------------------------------------------
+# Fan-out — four copy jobs from one sample booking, sequential then parallel.
+# The logic lives in fanout.py; this section is the HTTP and SSE skin.
+# --------------------------------------------------------------------------
+
+# One whole exercise (both passes, eight model calls) at a time, and at most
+# FANOUT_RUNS_PER_HOUR of them in any rolling hour. The page is public, so the
+# hourly cap is what keeps a stranger from spending the class quota.
+_fanout_busy = False
+_fanout_limiter = fanout.RateLimiter(limit=20, window_seconds=3600.0)
+
+FANOUT_MAX_RUN_SECONDS = 300
+
+
+class FanoutConfig(BaseModel):
+    llm_configured: bool = Field(
+        description="Whether an LLM endpoint and key are present in the environment."
+    )
+    llm_source: str | None = Field(
+        default=None, description="Which variable set supplied the configuration."
+    )
+    model: str | None = Field(default=None, description="The model the jobs call.")
+    runs_per_hour: int = Field(description="Hard cap on fan-out runs in any hour.")
+    runs_remaining: int = Field(description="Runs still allowed in the current hour.")
+    reset_in_seconds: int = Field(
+        description="Seconds until the oldest run leaves the window (0 when empty)."
+    )
+    busy: bool = Field(description="Whether a run is in progress right now.")
+    sample_booking: dict[str, str] = Field(
+        description="The made-up booking the jobs are given."
+    )
+    jobs: list[dict[str, Any]] = Field(description="The four jobs and their limits.")
+
+
+class FanoutRunSummary(BaseModel):
+    sequential_seconds: float
+    parallel_seconds: float
+    speedup: float | None
+    total_tokens: int
+    all_checks_passed: bool
+
+
+@app.get("/api/fanout/config", response_model=FanoutConfig, tags=["fanout"])
+def fanout_config() -> FanoutConfig:
+    """What the page needs to draw itself. Carries no secret, only a boolean."""
+    settings = fanout.llm_settings()
+    remaining, reset_in = _fanout_limiter.status()
+    return FanoutConfig(
+        llm_configured=settings is not None,
+        llm_source=settings.source if settings else None,
+        model=settings.model if settings else None,
+        runs_per_hour=_fanout_limiter.limit,
+        runs_remaining=remaining,
+        reset_in_seconds=int(reset_in),
+        busy=_fanout_busy,
+        sample_booking=fanout.SAMPLE_BOOKING,
+        jobs=[
+            {"key": job.key, "title": job.title, "rule": job.rule}
+            for job in fanout.JOBS
+        ],
+    )
+
+
+@app.post("/api/fanout/runs", tags=["fanout"])
+def fanout_run() -> StreamingResponse:
+    """Run the four jobs sequentially, then in parallel, streaming the results.
+
+    There is no request body: the booking is the fixed sample. Events are
+    `phase` (a pass is starting), `job` (one job's output and checks), `phase_result`
+    (a pass's stopwatch and tokens), `done` (both passes and the comparison), and
+    `error` for a problem before the first call.
+    """
+    global _fanout_busy
+
+    if fanout.llm_settings() is None:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "No LLM is configured. Set LLM_BASE_URL and LLM_API_KEY (and "
+                "optionally LLM_MODEL), or ANTHROPIC_BASE_URL and "
+                "ANTHROPIC_AUTH_TOKEN, for this environment."
+            ),
+        )
+    if _fanout_busy:
+        raise HTTPException(
+            status_code=409,
+            detail="A fan-out run is already in progress. Wait for it to finish.",
+        )
+    acquired, wait_seconds = _fanout_limiter.try_acquire()
+    if not acquired:
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                f"The hourly limit of {_fanout_limiter.limit} fan-out runs is used "
+                f"up. Try again in {int(wait_seconds) + 1} seconds."
+            ),
+            headers={"Retry-After": str(int(wait_seconds) + 1)},
+        )
+    _fanout_busy = True
+
+    return StreamingResponse(
+        _fanout_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+async def _fanout_stream() -> AsyncIterator[str]:
+    global _fanout_busy
+    settings = fanout.llm_settings()
+    assert settings is not None  # fanout_run checked before we were created
+    llm = fanout.GatewayLLM(settings)
+
+    # Events are produced inside a worker task and drained here, so a client that
+    # disconnects cancels the work instead of leaving eight calls running.
+    queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+
+    def emit(event: dict[str, Any]) -> None:
+        queue.put_nowait(event)
+
+    async def produce() -> None:
+        try:
+            await fanout.run_all(llm, fanout.SAMPLE_BOOKING, emit)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - reported to the page, not raised
+            emit({"type": "error", "message": f"the run failed: {exc}"})
+        finally:
+            queue.put_nowait(None)
+
+    task = asyncio.create_task(produce())
+    started = time.monotonic()
+    try:
+        while True:
+            remaining = started + FANOUT_MAX_RUN_SECONDS - time.monotonic()
+            if remaining <= 0:
+                yield _frame(
+                    "error",
+                    message=(
+                        f"Stopped after {FANOUT_MAX_RUN_SECONDS}s. The model may be "
+                        "slow or unreachable; the results above are what arrived."
+                    ),
+                )
+                break
+            try:
+                event = await asyncio.wait_for(queue.get(), remaining)
+            except asyncio.TimeoutError:
+                continue  # the cap check above runs again and reports
+            if event is None:
+                break
+            yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+    finally:
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):  # noqa: BLE001
+            pass
+        _fanout_busy = False
+
+
+@app.get("/fanout", response_class=HTMLResponse, include_in_schema=False)
+def fanout_page() -> HTMLResponse:
+    """The Fan-out page."""
+    return HTMLResponse(FANOUT_PAGE.read_text(encoding="utf-8"))
