@@ -2,14 +2,16 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Jev Triage",
-    "version": "1.1.0",
-    "description": "Two demo pages for Nanyang Limousine. The triage page runs the Jev traffic-light script (limo_jev.py) as a subprocess and streams its verbose stdout/stderr as Server-Sent Events. The Fan-out page runs four independent copy jobs from one fixed sample booking twice — one by one, then all at once — and reports both stopwatches and token totals; each output is checked in code for its length limit and for any phone number or price the booking does not contain."
+    "version": "1.2.0",
+    "description": "Three demo pages for Nanyang Limousine. The triage page runs the Jev traffic-light script (limo_jev.py) as a subprocess and streams its verbose stdout/stderr as Server-Sent Events. The Fan-out page runs four independent copy jobs from one fixed sample booking twice — one by one, then all at once — and reports both stopwatches and token totals; each output is checked in code for its length limit and for any phone number or price the booking does not contain. The Crew page runs a two-agent CrewAI crew (a writer, then a checker) on a message and streams the crew's verbose output line by line."
   },
   "paths": {
     "/health": {
       "get": {
         "summary": "Readiness probe: 200 whenever the process is serving.",
-        "tags": ["platform"],
+        "tags": [
+          "platform"
+        ],
         "responses": {
           "200": {
             "description": "The process is up.",
@@ -17,9 +19,16 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "required": ["status"],
+                  "required": [
+                    "status"
+                  ],
                   "properties": {
-                    "status": { "type": "string", "enum": ["ok"] }
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "ok"
+                      ]
+                    }
                   }
                 }
               }
@@ -31,13 +40,116 @@
     "/api/config": {
       "get": {
         "summary": "What the page needs to draw itself: whether the key is set, the script name, and the test-suite size. Carries no secret, only a boolean.",
-        "tags": ["triage"],
+        "tags": [
+          "triage"
+        ],
         "responses": {
           "200": {
             "description": "Page configuration.",
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/Config" }
+                "schema": {
+                  "$ref": "#/components/schemas/Config"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/crew/config": {
+      "get": {
+        "summary": "What the Crew page needs to draw itself: whether an LLM is configured, the installed and pinned crewai versions, and the hourly run budget. Carries no secret, only a boolean.",
+        "tags": [
+          "crew"
+        ],
+        "responses": {
+          "200": {
+            "description": "Crew page configuration.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CrewConfig"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/crew/runs": {
+      "post": {
+        "summary": "Run the two-agent CrewAI crew on one message and stream its verbose output as Server-Sent Events (line, stderr, exit, error).",
+        "tags": [
+          "crew"
+        ],
+        "description": "One run is two sequential model calls (writer, then checker). At most one run is in progress at a time, and at most 20 runs are allowed in any rolling hour.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CrewRunRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "An open text/event-stream. Each `data:` frame is one JSON object with a `type` field of `line`, `stderr`, `exit` or `error` — the same framing as `/api/runs`.",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunEvent"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A crew run is already in progress.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The message is empty or longer than 2000 characters.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "The hourly run budget is used up. The `Retry-After` header says how long to wait.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds until the oldest run leaves the one-hour window.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No LLM is configured, or crewai is not installed in this environment.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
               }
             }
           }
@@ -47,12 +159,16 @@
     "/api/runs": {
       "post": {
         "summary": "Start the triage script and stream its output as Server-Sent Events (line, stderr, exit, error).",
-        "tags": ["triage"],
+        "tags": [
+          "triage"
+        ],
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
-              "schema": { "$ref": "#/components/schemas/RunRequest" }
+              "schema": {
+                "$ref": "#/components/schemas/RunRequest"
+              }
             }
           }
         },
@@ -61,7 +177,9 @@
             "description": "An open text/event-stream. Each `data:` frame is one JSON object with a `type` field of `line`, `stderr`, `exit` or `error`.",
             "content": {
               "text/event-stream": {
-                "schema": { "$ref": "#/components/schemas/RunEvent" }
+                "schema": {
+                  "$ref": "#/components/schemas/RunEvent"
+                }
               }
             }
           },
@@ -69,7 +187,9 @@
             "description": "A run is already in progress.",
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/Error" }
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
               }
             }
           },
@@ -77,7 +197,9 @@
             "description": "The request is contradictory or empty (e.g. `draft` without `message`).",
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/Error" }
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
               }
             }
           },
@@ -85,7 +207,9 @@
             "description": "TYPESAFE_API_KEY is not set for this environment.",
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/Error" }
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
               }
             }
           }
@@ -95,13 +219,17 @@
     "/api/fanout/config": {
       "get": {
         "summary": "What the Fan-out page needs to draw itself: whether an LLM is configured, the hourly run budget, the fixed sample booking and the four jobs. Carries no secret, only a boolean.",
-        "tags": ["fanout"],
+        "tags": [
+          "fanout"
+        ],
         "responses": {
           "200": {
             "description": "Fan-out page configuration.",
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/FanoutConfig" }
+                "schema": {
+                  "$ref": "#/components/schemas/FanoutConfig"
+                }
               }
             }
           }
@@ -111,14 +239,18 @@
     "/api/fanout/runs": {
       "post": {
         "summary": "Run the four copy jobs sequentially, then in parallel, and stream every job's output, checks, stopwatch and token count as Server-Sent Events.",
-        "tags": ["fanout"],
+        "tags": [
+          "fanout"
+        ],
         "description": "There is no request body: the booking is the fixed sample. At most one run is in progress at a time, and at most 20 runs are allowed in any rolling hour.",
         "responses": {
           "200": {
             "description": "An open text/event-stream. Each `data:` frame is one JSON object with a `type` field of `phase`, `job`, `phase_result`, `done` or `error`.",
             "content": {
               "text/event-stream": {
-                "schema": { "$ref": "#/components/schemas/FanoutEvent" }
+                "schema": {
+                  "$ref": "#/components/schemas/FanoutEvent"
+                }
               }
             }
           },
@@ -126,7 +258,9 @@
             "description": "A fan-out run is already in progress.",
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/Error" }
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
               }
             }
           },
@@ -135,12 +269,16 @@
             "headers": {
               "Retry-After": {
                 "description": "Seconds until the oldest run leaves the one-hour window.",
-                "schema": { "type": "integer" }
+                "schema": {
+                  "type": "integer"
+                }
               }
             },
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/Error" }
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
               }
             }
           },
@@ -148,7 +286,9 @@
             "description": "No LLM endpoint and key are configured for this environment.",
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/Error" }
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
               }
             }
           }
@@ -158,113 +298,394 @@
   },
   "components": {
     "schemas": {
+      "CrewConfig": {
+        "type": "object",
+        "required": [
+          "llm_configured",
+          "pinned_version",
+          "runs_per_hour",
+          "runs_remaining",
+          "reset_in_seconds",
+          "busy",
+          "max_message_chars"
+        ],
+        "properties": {
+          "llm_configured": {
+            "type": "boolean",
+            "description": "Whether an LLM endpoint and key are present in the environment."
+          },
+          "llm_source": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Which variable set supplied the configuration (`LLM_*` or `workspace gateway`)."
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The model the crew's agents call."
+          },
+          "crewai_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The installed crewai version, or null when crewai is not installed."
+          },
+          "pinned_version": {
+            "type": "string",
+            "description": "The crewai version this app pins. A run refuses if the installed version differs."
+          },
+          "runs_per_hour": {
+            "type": "integer",
+            "description": "Hard cap on crew runs in any rolling hour."
+          },
+          "runs_remaining": {
+            "type": "integer",
+            "description": "Runs still allowed in the current hour."
+          },
+          "reset_in_seconds": {
+            "type": "integer",
+            "description": "Seconds until the oldest run leaves the window (0 when the window is empty)."
+          },
+          "busy": {
+            "type": "boolean",
+            "description": "Whether a run is in progress right now."
+          },
+          "max_message_chars": {
+            "type": "integer",
+            "description": "Longest message the page accepts."
+          }
+        }
+      },
+      "CrewRunRequest": {
+        "type": "object",
+        "required": [
+          "message"
+        ],
+        "properties": {
+          "message": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000,
+            "description": "The dispatcher's message for the crew to reply to. Sent to the crew on stdin, never on a command line."
+          }
+        }
+      },
       "FanoutConfig": {
         "type": "object",
-        "required": ["llm_configured", "runs_per_hour", "runs_remaining", "reset_in_seconds", "busy", "sample_booking", "jobs"],
+        "required": [
+          "llm_configured",
+          "runs_per_hour",
+          "runs_remaining",
+          "reset_in_seconds",
+          "busy",
+          "sample_booking",
+          "jobs"
+        ],
         "properties": {
-          "llm_configured": { "type": "boolean", "description": "Whether an LLM endpoint and key are present in the environment." },
-          "llm_source": { "type": ["string", "null"], "description": "Which variable set supplied the configuration (`LLM_*` or `workspace gateway`)." },
-          "model": { "type": ["string", "null"], "description": "The model the jobs call." },
-          "runs_per_hour": { "type": "integer", "description": "Hard cap on fan-out runs in any rolling hour." },
-          "runs_remaining": { "type": "integer", "description": "Runs still allowed in the current hour." },
-          "reset_in_seconds": { "type": "integer", "description": "Seconds until the oldest run leaves the window (0 when the window is empty)." },
-          "busy": { "type": "boolean", "description": "Whether a run is in progress right now." },
+          "llm_configured": {
+            "type": "boolean",
+            "description": "Whether an LLM endpoint and key are present in the environment."
+          },
+          "llm_source": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Which variable set supplied the configuration (`LLM_*` or `workspace gateway`)."
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The model the jobs call."
+          },
+          "runs_per_hour": {
+            "type": "integer",
+            "description": "Hard cap on fan-out runs in any rolling hour."
+          },
+          "runs_remaining": {
+            "type": "integer",
+            "description": "Runs still allowed in the current hour."
+          },
+          "reset_in_seconds": {
+            "type": "integer",
+            "description": "Seconds until the oldest run leaves the window (0 when the window is empty)."
+          },
+          "busy": {
+            "type": "boolean",
+            "description": "Whether a run is in progress right now."
+          },
           "sample_booking": {
             "type": "object",
             "description": "The made-up booking the jobs are given. Same keys as the four jobs' prompts.",
-            "additionalProperties": { "type": "string" }
+            "additionalProperties": {
+              "type": "string"
+            }
           },
           "jobs": {
             "type": "array",
             "description": "The four jobs, in the order the sequential pass runs them.",
-            "items": { "$ref": "#/components/schemas/FanoutJob" }
+            "items": {
+              "$ref": "#/components/schemas/FanoutJob"
+            }
           }
         }
       },
       "FanoutJob": {
         "type": "object",
-        "required": ["key", "title", "rule"],
+        "required": [
+          "key",
+          "title",
+          "rule"
+        ],
         "properties": {
-          "key": { "type": "string", "enum": ["whatsapp", "job_sheet", "subject", "summary"] },
-          "title": { "type": "string", "description": "Human-readable job name, as shown on the page." },
-          "rule": { "type": "string", "description": "The job's length limit in words, e.g. `at most 300 characters`." }
+          "key": {
+            "type": "string",
+            "enum": [
+              "whatsapp",
+              "job_sheet",
+              "subject",
+              "summary"
+            ]
+          },
+          "title": {
+            "type": "string",
+            "description": "Human-readable job name, as shown on the page."
+          },
+          "rule": {
+            "type": "string",
+            "description": "The job's length limit in words, e.g. `at most 300 characters`."
+          }
         }
       },
       "FanoutCheck": {
         "type": "object",
-        "required": ["key", "label", "ok"],
+        "required": [
+          "key",
+          "label",
+          "ok"
+        ],
         "properties": {
-          "key": { "type": "string", "enum": ["length", "single_line", "phone", "price"], "description": "Which check this is. `single_line` applies only to the subject line and the staff summary." },
-          "label": { "type": "string", "description": "A short result, e.g. `248/300 characters` or `invented phone: 6123 4567`." },
-          "ok": { "type": "boolean", "description": "Whether the output passed this check." },
-          "detail": { "type": "string", "description": "On live `job` events, what the check requires." }
+          "key": {
+            "type": "string",
+            "enum": [
+              "length",
+              "single_line",
+              "phone",
+              "price"
+            ],
+            "description": "Which check this is. `single_line` applies only to the subject line and the staff summary."
+          },
+          "label": {
+            "type": "string",
+            "description": "A short result, e.g. `248/300 characters` or `invented phone: 6123 4567`."
+          },
+          "ok": {
+            "type": "boolean",
+            "description": "Whether the output passed this check."
+          },
+          "detail": {
+            "type": "string",
+            "description": "On live `job` events, what the check requires."
+          }
         }
       },
       "FanoutEvent": {
         "type": "object",
-        "required": ["type"],
+        "required": [
+          "type"
+        ],
         "description": "One SSE frame. Fields present depend on `type`.",
         "properties": {
-          "type": { "type": "string", "enum": ["phase", "job", "phase_result", "done", "error"] },
-          "phase": { "type": "string", "enum": ["sequential", "parallel"], "description": "For `phase`, `job` and `phase_result`: which pass this is about." },
-          "job": { "type": "string", "description": "For `job`: the job's key." },
-          "title": { "type": "string", "description": "For `job`: the job's human-readable name." },
-          "output": { "type": "string", "description": "For `job`: the model's copy, as written, even when a check failed." },
-          "error": { "type": ["string", "null"], "description": "For `job`: why the call failed, when it did. A failed job never stops the others." },
-          "elapsed_ms": { "type": "integer", "description": "For `job`: wall time of that one call." },
+          "type": {
+            "type": "string",
+            "enum": [
+              "phase",
+              "job",
+              "phase_result",
+              "done",
+              "error"
+            ]
+          },
+          "phase": {
+            "type": "string",
+            "enum": [
+              "sequential",
+              "parallel"
+            ],
+            "description": "For `phase`, `job` and `phase_result`: which pass this is about."
+          },
+          "job": {
+            "type": "string",
+            "description": "For `job`: the job's key."
+          },
+          "title": {
+            "type": "string",
+            "description": "For `job`: the job's human-readable name."
+          },
+          "output": {
+            "type": "string",
+            "description": "For `job`: the model's copy, as written, even when a check failed."
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For `job`: why the call failed, when it did. A failed job never stops the others."
+          },
+          "elapsed_ms": {
+            "type": "integer",
+            "description": "For `job`: wall time of that one call."
+          },
           "tokens": {
             "type": "object",
             "description": "For `job`: the call's token usage.",
-            "required": ["prompt", "completion", "total"],
+            "required": [
+              "prompt",
+              "completion",
+              "total"
+            ],
             "properties": {
-              "prompt": { "type": "integer" },
-              "completion": { "type": "integer" },
-              "total": { "type": "integer" }
+              "prompt": {
+                "type": "integer"
+              },
+              "completion": {
+                "type": "integer"
+              },
+              "total": {
+                "type": "integer"
+              }
             }
           },
           "checks": {
             "type": "array",
             "description": "For `job`: the checks run on the output, in order.",
-            "items": { "$ref": "#/components/schemas/FanoutCheck" }
+            "items": {
+              "$ref": "#/components/schemas/FanoutCheck"
+            }
           },
-          "ok": { "type": "boolean", "description": "For `job`: true when the call succeeded and every check passed." },
-          "elapsed_seconds": { "type": "number", "description": "For `phase_result` and `done`: that pass's stopwatch." },
-          "total_tokens": { "type": "integer", "description": "For `phase_result`: that pass's total tokens. For `done`: both passes together." },
-          "prompt_tokens": { "type": "integer", "description": "For `phase_result`: prompt tokens across the pass's four calls." },
-          "completion_tokens": { "type": "integer", "description": "For `phase_result`: completion tokens across the pass's four calls." },
-          "checks_passed": { "type": "boolean", "description": "For `phase_result`: true when all four jobs succeeded and passed every check." },
-          "sequential": { "$ref": "#/components/schemas/FanoutPhaseResult", "description": "For `done`: the sequential pass." },
-          "parallel": { "$ref": "#/components/schemas/FanoutPhaseResult", "description": "For `done`: the parallel pass." },
-          "all_checks_passed": { "type": "boolean", "description": "For `done`: true only when both passes passed every check." },
-          "speedup": { "type": ["number", "null"], "description": "For `done`: sequential seconds divided by parallel seconds." },
-          "message": { "type": "string", "description": "For `error`: what went wrong." }
+          "ok": {
+            "type": "boolean",
+            "description": "For `job`: true when the call succeeded and every check passed."
+          },
+          "elapsed_seconds": {
+            "type": "number",
+            "description": "For `phase_result` and `done`: that pass's stopwatch."
+          },
+          "total_tokens": {
+            "type": "integer",
+            "description": "For `phase_result`: that pass's total tokens. For `done`: both passes together."
+          },
+          "prompt_tokens": {
+            "type": "integer",
+            "description": "For `phase_result`: prompt tokens across the pass's four calls."
+          },
+          "completion_tokens": {
+            "type": "integer",
+            "description": "For `phase_result`: completion tokens across the pass's four calls."
+          },
+          "checks_passed": {
+            "type": "boolean",
+            "description": "For `phase_result`: true when all four jobs succeeded and passed every check."
+          },
+          "sequential": {
+            "$ref": "#/components/schemas/FanoutPhaseResult",
+            "description": "For `done`: the sequential pass."
+          },
+          "parallel": {
+            "$ref": "#/components/schemas/FanoutPhaseResult",
+            "description": "For `done`: the parallel pass."
+          },
+          "all_checks_passed": {
+            "type": "boolean",
+            "description": "For `done`: true only when both passes passed every check."
+          },
+          "speedup": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "For `done`: sequential seconds divided by parallel seconds."
+          },
+          "message": {
+            "type": "string",
+            "description": "For `error`: what went wrong."
+          }
         }
       },
       "FanoutPhaseResult": {
         "type": "object",
-        "required": ["elapsed_seconds", "total_tokens", "prompt_tokens", "completion_tokens", "checks_passed", "jobs"],
+        "required": [
+          "elapsed_seconds",
+          "total_tokens",
+          "prompt_tokens",
+          "completion_tokens",
+          "checks_passed",
+          "jobs"
+        ],
         "properties": {
-          "elapsed_seconds": { "type": "number" },
-          "total_tokens": { "type": "integer" },
-          "prompt_tokens": { "type": "integer" },
-          "completion_tokens": { "type": "integer" },
-          "checks_passed": { "type": "boolean" },
+          "elapsed_seconds": {
+            "type": "number"
+          },
+          "total_tokens": {
+            "type": "integer"
+          },
+          "prompt_tokens": {
+            "type": "integer"
+          },
+          "completion_tokens": {
+            "type": "integer"
+          },
+          "checks_passed": {
+            "type": "boolean"
+          },
           "jobs": {
             "type": "array",
             "description": "The four jobs in fixed order, with their output, timing, tokens and checks.",
             "items": {
               "type": "object",
-              "required": ["job", "title", "output", "elapsed_ms", "tokens", "checks"],
+              "required": [
+                "job",
+                "title",
+                "output",
+                "elapsed_ms",
+                "tokens",
+                "checks"
+              ],
               "properties": {
-                "job": { "type": "string" },
-                "title": { "type": "string" },
-                "output": { "type": "string" },
-                "error": { "type": ["string", "null"] },
-                "elapsed_ms": { "type": "integer" },
-                "tokens": { "type": "integer" },
+                "job": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "output": {
+                  "type": "string"
+                },
+                "error": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "elapsed_ms": {
+                  "type": "integer"
+                },
+                "tokens": {
+                  "type": "integer"
+                },
                 "checks": {
                   "type": "array",
-                  "items": { "$ref": "#/components/schemas/FanoutCheck" }
+                  "items": {
+                    "$ref": "#/components/schemas/FanoutCheck"
+                  }
                 }
               }
             }
@@ -273,20 +694,44 @@
       },
       "Config": {
         "type": "object",
-        "required": ["key_configured", "script", "test_case_count", "max_run_seconds", "busy"],
+        "required": [
+          "key_configured",
+          "script",
+          "test_case_count",
+          "max_run_seconds",
+          "busy"
+        ],
         "properties": {
-          "key_configured": { "type": "boolean", "description": "Whether TYPESAFE_API_KEY is set for this environment." },
-          "script": { "type": "string", "description": "Filename of the script that runs." },
-          "test_case_count": { "type": "integer", "description": "Messages in the built-in test suite." },
-          "max_run_seconds": { "type": "integer", "description": "Watchdog limit for one run." },
-          "busy": { "type": "boolean", "description": "Whether a run is in progress right now." }
+          "key_configured": {
+            "type": "boolean",
+            "description": "Whether TYPESAFE_API_KEY is set for this environment."
+          },
+          "script": {
+            "type": "string",
+            "description": "Filename of the script that runs."
+          },
+          "test_case_count": {
+            "type": "integer",
+            "description": "Messages in the built-in test suite."
+          },
+          "max_run_seconds": {
+            "type": "integer",
+            "description": "Watchdog limit for one run."
+          },
+          "busy": {
+            "type": "boolean",
+            "description": "Whether a run is in progress right now."
+          }
         }
       },
       "RunRequest": {
         "type": "object",
         "properties": {
           "message": {
-            "type": ["string", "null"],
+            "type": [
+              "string",
+              "null"
+            ],
             "maxLength": 2000,
             "description": "Classify just this message. Omit it to run the built-in test suite."
           },
@@ -299,21 +744,50 @@
       },
       "RunEvent": {
         "type": "object",
-        "required": ["type"],
+        "required": [
+          "type"
+        ],
         "properties": {
-          "type": { "type": "string", "enum": ["line", "stderr", "exit", "error"] },
-          "text": { "type": "string", "description": "For `line` and `stderr`: one line of output with its line ending removed." },
-          "message": { "type": "string", "description": "For `error`: a problem starting, timing out or reading the run." },
-          "exit_code": { "type": "integer", "description": "For `exit`: the script's exit status." },
-          "elapsed_seconds": { "type": "number", "description": "For `exit`: wall time of the run." },
-          "timed_out": { "type": "boolean", "description": "For `exit`: true when the watchdog stopped the run." }
+          "type": {
+            "type": "string",
+            "enum": [
+              "line",
+              "stderr",
+              "exit",
+              "error"
+            ]
+          },
+          "text": {
+            "type": "string",
+            "description": "For `line` and `stderr`: one line of output with its line ending removed."
+          },
+          "message": {
+            "type": "string",
+            "description": "For `error`: a problem starting, timing out or reading the run."
+          },
+          "exit_code": {
+            "type": "integer",
+            "description": "For `exit`: the script's exit status."
+          },
+          "elapsed_seconds": {
+            "type": "number",
+            "description": "For `exit`: wall time of the run."
+          },
+          "timed_out": {
+            "type": "boolean",
+            "description": "For `exit`: true when the watchdog stopped the run."
+          }
         }
       },
       "Error": {
         "type": "object",
-        "required": ["detail"],
+        "required": [
+          "detail"
+        ],
         "properties": {
-          "detail": { "type": "string" }
+          "detail": {
+            "type": "string"
+          }
         }
       }
     }

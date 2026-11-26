@@ -1,3 +1,12 @@
 fastapi>=0.115
 uvicorn[standard]>=0.32
 httpx>=0.27
+
+# The Crew page's crew. Pinned exactly: crew.py refuses to run on any other
+# version, and main.py's /api/crew/config reports a mismatch rather than
+# letting a drifted install pass for the pinned one.
+#
+# Note crewai pins pydantic<2.13, so this pulls pydantic down from the 2.14 the
+# rest of the app used. fastapi is happy on both; keep that in mind before
+# raising the crewai pin past a release that widens the pydantic constraint.
+crewai==1.15.44

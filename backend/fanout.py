@@ -334,6 +334,21 @@ class LLMSettings:
     model: str
     source: str  # "LLM_*" or "workspace gateway"
 
+    @property
+    def chat_completions_url(self) -> str:
+        """The OpenAI-compatible path, as fan-out calls it directly."""
+        return self.base_url.rstrip("/") + "/v1/chat/completions"
+
+    @property
+    def openai_base_url(self) -> str:
+        """The same endpoint as a client base URL, for the native OpenAI SDK.
+
+        The SDK appends `/chat/completions` itself, so this stops at `/v1`.
+        crew.py builds its LLM from this, which keeps the Crew page reading the
+        same environment as the Fan-out page instead of a second configuration.
+        """
+        return self.base_url.rstrip("/") + "/v1"
+
 
 def _env(name: str) -> str:
     return os.environ.get(name, "").strip()
@@ -380,7 +395,7 @@ class GatewayLLM:
     async def complete(
         self, system: str, user: str, max_tokens: int = 700
     ) -> Completion:
-        url = self._settings.base_url.rstrip("/") + "/v1/chat/completions"
+        url = self._settings.chat_completions_url
         payload: dict[str, Any] = {
             "model": self._settings.model,
             "max_tokens": max_tokens,

@@ -508,3 +508,257 @@ async def _fanout_stream() -> AsyncIterator[str]:
 def fanout_page() -> HTMLResponse:
     """The Fan-out page."""
     return HTMLResponse(FANOUT_PAGE.read_text(encoding="utf-8"))
+
+
+# --------------------------------------------------------------------------
+# Crew — a two-agent CrewAI crew, streamed the same way limo_jev.py is.
+# The crew itself lives in crew.py; this section runs it and forwards its
+# stdout/stderr. It reads the same LLM settings as the Fan-out page.
+# --------------------------------------------------------------------------
+
+CREW_SCRIPT = HERE / "crew.py"
+CREW_PAGE = HERE / "crew.html"
+
+# Must match crew.PINNED_CREWAI and requirements.txt. crew.py refuses to run on
+# any other version, so a drifted pin fails loudly instead of silently.
+CREW_PINNED_VERSION = "1.15.44"
+CREW_MAX_MESSAGE_CHARS = 2000
+
+# crewai loads a lot of modules on a cold start, then makes two model calls.
+# Five minutes is generous for that and still bounds a hung run.
+CREW_MAX_RUN_SECONDS = 300
+
+_crew_busy = False
+_crew_limiter = fanout.RateLimiter(limit=20, window_seconds=3600.0)
+
+
+class CrewConfig(BaseModel):
+    llm_configured: bool = Field(
+        description="Whether an LLM endpoint and key are present in the environment."
+    )
+    llm_source: str | None = Field(default=None, description="Which variable set supplied it.")
+    model: str | None = Field(default=None, description="The model the crew's agents call.")
+    crewai_version: str | None = Field(
+        default=None,
+        description="The installed crewai version, or null when crewai is not installed.",
+    )
+    pinned_version: str = Field(description="The crewai version this app pins.")
+    runs_per_hour: int = Field(description="Hard cap on crew runs in any hour.")
+    runs_remaining: int = Field(description="Runs still allowed in the current hour.")
+    reset_in_seconds: int = Field(
+        description="Seconds until the oldest run leaves the window (0 when empty)."
+    )
+    busy: bool = Field(description="Whether a run is in progress right now.")
+    max_message_chars: int = Field(description="Longest message the page accepts.")
+
+
+def _crewai_version() -> str | None:
+    """The installed crewai version, or None when it is not installed.
+
+    Read from distribution metadata rather than by importing crewai: importing
+    it takes seconds and pulls in most of its dependency tree, and the config
+    endpoint must stay cheap.
+    """
+    try:
+        from importlib.metadata import version
+
+        return version("crewai")
+    except Exception:  # noqa: BLE001 - any failure means "not installed"
+        return None
+
+
+@app.get("/api/crew/config", response_model=CrewConfig, tags=["crew"])
+def crew_config() -> CrewConfig:
+    """What the Crew page needs to draw itself. Carries no secret, only a boolean."""
+    settings = fanout.llm_settings()
+    remaining, reset_in = _crew_limiter.status()
+    return CrewConfig(
+        llm_configured=settings is not None,
+        llm_source=settings.source if settings else None,
+        model=settings.model if settings else None,
+        crewai_version=_crewai_version(),
+        pinned_version=CREW_PINNED_VERSION,
+        runs_per_hour=_crew_limiter.limit,
+        runs_remaining=remaining,
+        reset_in_seconds=int(reset_in),
+        busy=_crew_busy,
+        max_message_chars=CREW_MAX_MESSAGE_CHARS,
+    )
+
+
+class CrewRunRequest(BaseModel):
+    message: str = Field(
+        min_length=1,
+        max_length=CREW_MAX_MESSAGE_CHARS,
+        description="The dispatcher's message for the crew to reply to.",
+    )
+
+
+@app.post("/api/crew/runs", tags=["crew"])
+def crew_run(req: CrewRunRequest) -> StreamingResponse:
+    """Run the crew and stream its verbose output as Server-Sent Events.
+
+    Each frame is one JSON object: `line` or `stderr` for a line of the crew's
+    output, `exit` with the exit status and elapsed time, `error` for a problem
+    before the crew started.
+    """
+    global _crew_busy
+
+    if not req.message.strip():
+        raise HTTPException(status_code=422, detail="The message is empty.")
+    if fanout.llm_settings() is None:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "No LLM is configured. Set LLM_BASE_URL and LLM_API_KEY (and "
+                "optionally LLM_MODEL), or ANTHROPIC_BASE_URL and "
+                "ANTHROPIC_AUTH_TOKEN, for this environment."
+            ),
+        )
+    if _crewai_version() is None:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "crewai is not installed in this environment. The app requires "
+                f"crewai=={CREW_PINNED_VERSION}; check the deploy requirements."
+            ),
+        )
+    if _crew_busy:
+        raise HTTPException(
+            status_code=409,
+            detail="A crew run is already in progress. Wait for it to finish.",
+        )
+    acquired, wait_seconds = _crew_limiter.try_acquire()
+    if not acquired:
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                f"The hourly limit of {_crew_limiter.limit} crew runs is used up. "
+                f"Try again in {int(wait_seconds) + 1} seconds."
+            ),
+            headers={"Retry-After": str(int(wait_seconds) + 1)},
+        )
+    _crew_busy = True
+
+    return StreamingResponse(
+        _crew_stream(req.message),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+async def _crew_stream(message: str) -> AsyncIterator[str]:
+    global _crew_busy
+    env = dict(os.environ)
+    started = time.monotonic()
+    queue: asyncio.Queue[str | None] = asyncio.Queue()
+    timed_out = False
+    proc: asyncio.subprocess.Process | None = None
+
+    try:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-u",
+                str(CREW_SCRIPT),
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+                cwd=str(HERE),
+                start_new_session=True,
+            )
+        except OSError as exc:
+            yield _frame("error", message=f"could not start the crew: {exc}")
+            return
+
+        assert proc.stdin is not None
+        # The message goes in on stdin, never on the argument list.
+        proc.stdin.write(message.encode("utf-8"))
+        await proc.stdin.drain()
+        proc.stdin.close()
+
+        assert proc.stdout is not None and proc.stderr is not None
+
+        async def read_stream(stream: asyncio.StreamReader, kind: str) -> None:
+            pending = ""
+            while True:
+                remaining = started + CREW_MAX_RUN_SECONDS - time.monotonic()
+                if remaining <= 0:
+                    return
+                try:
+                    chunk = await asyncio.wait_for(stream.read(65536), remaining)
+                except asyncio.TimeoutError:
+                    return
+                if not chunk:
+                    break
+                pending += chunk.decode("utf-8", "replace")
+                while "\n" in pending:
+                    line, _, pending = pending.partition("\n")
+                    await queue.put(_frame(kind, text=_clean(line)))
+                while len(pending) > MAX_LINE_CHARS:
+                    piece, pending = pending[:MAX_LINE_CHARS], pending[MAX_LINE_CHARS:]
+                    await queue.put(_frame(kind, text=_clean(piece)))
+            if pending:
+                await queue.put(_frame(kind, text=_clean(pending)))
+
+        async def read_all() -> None:
+            try:
+                await asyncio.gather(
+                    read_stream(proc.stdout, "line"),
+                    read_stream(proc.stderr, "stderr"),
+                )
+            finally:
+                await queue.put(None)
+
+        pumps = [asyncio.create_task(read_all())]
+        try:
+            while True:
+                frame = await queue.get()
+                if frame is None:
+                    break
+                yield frame
+
+            remaining = started + CREW_MAX_RUN_SECONDS - time.monotonic()
+            try:
+                if remaining <= 0:
+                    raise asyncio.TimeoutError
+                await asyncio.wait_for(proc.wait(), remaining)
+            except asyncio.TimeoutError:
+                timed_out = True
+                _kill(proc)
+                await proc.wait()
+        finally:
+            for task in pumps:
+                task.cancel()
+            await asyncio.gather(*pumps, return_exceptions=True)
+
+        elapsed = round(time.monotonic() - started, 1)
+        if timed_out:
+            yield _frame(
+                "error",
+                message=(
+                    f"Stopped after {CREW_MAX_RUN_SECONDS}s. The crew may be slow "
+                    "or the model unreachable; the output above is what arrived."
+                ),
+            )
+        yield _frame("exit", exit_code=proc.returncode, elapsed_seconds=elapsed,
+                     timed_out=timed_out)
+    finally:
+        if proc is not None and proc.returncode is None:
+            _kill(proc)
+            try:
+                await proc.wait()
+            except Exception:  # noqa: BLE001 - best effort on cancel
+                pass
+        _crew_busy = False
+
+
+@app.get("/crew", response_class=HTMLResponse, include_in_schema=False)
+def crew_page() -> HTMLResponse:
+    """The Crew page."""
+    return HTMLResponse(CREW_PAGE.read_text(encoding="utf-8"))

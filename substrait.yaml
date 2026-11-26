@@ -1,5 +1,5 @@
 description: >
-  Two demo pages for Nanyang Limousine. Triage runs the Jev traffic-light script
+  Three demo pages for Nanyang Limousine. Triage runs the Jev traffic-light script
   from a button and streams its verbose output line by line — the built-in
   11-message table, or one customer message typed in — for the operator who wants
   a message's RED / AMBER / GREEN reading without opening a terminal. Fan-out runs
@@ -7,7 +7,9 @@ description: >
   subject and a staff summary) from one fixed made-up booking, once one by one and
   once all at once, and puts both stopwatches, the token totals and the four
   outputs side by side; every output is checked in code for its length limit and
-  for any phone number or price the booking does not contain. It stores nothing.
+  for any phone number or price the booking does not contain. Crew runs a two-agent
+  CrewAI crew (a writer, then a checker) on a message and streams the crew's verbose
+  output as it works. It stores nothing.
 # Skill/plugin version this app was last deployed with — stamped by
 # /substrait:deploy; do not edit by hand.
 scaffold_version: 2026.09.22.075110

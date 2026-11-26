@@ -1,0 +1,418 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Crew — Jev Triage</title>
+<style>
+  :root {
+    --bg: #0e1116;
+    --panel: #161b22;
+    --panel-edge: #242c37;
+    --text: #e6edf3;
+    --muted: #8b97a6;
+    --faint: #5c6875;
+    --accent: #e8632a;
+    --accent-ink: #150a05;
+    --ok: #3fb950;
+    --warn: #d29922;
+    --err: #f85149;
+    --mono: ui-monospace, "SF Mono", "Cascadia Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 15px/1.5 var(--sans);
+    display: flex;
+    flex-direction: column;
+  }
+  header {
+    padding: 18px 24px 14px;
+    border-bottom: 1px solid var(--panel-edge);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 6px 16px;
+  }
+  h1 { margin: 0; font-size: 19px; font-weight: 650; letter-spacing: -0.01em; }
+  h1 span { color: var(--accent); }
+  header p { margin: 0; color: var(--muted); font-size: 13px; }
+  header nav { margin-left: auto; font-size: 13px; display: flex; gap: 12px; }
+  header nav a { color: var(--muted); text-decoration: none; border-bottom: 1px solid var(--panel-edge); }
+  header nav a:hover { color: var(--text); }
+  main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding: 18px 24px 22px;
+    min-height: 0;
+    max-width: 1400px;
+    width: 100%;
+    margin: 0 auto;
+  }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  button {
+    font: inherit;
+    font-weight: 600;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    padding: 9px 16px;
+    cursor: pointer;
+    transition: filter .12s, background .12s;
+  }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  button:not(:disabled):hover { filter: brightness(1.1); }
+  .primary { background: var(--accent); color: var(--accent-ink); }
+  .secondary { background: var(--panel); color: var(--text); border-color: var(--panel-edge); }
+  .hint { color: var(--faint); font-size: 12.5px; }
+  textarea {
+    font: inherit;
+    width: 100%;
+    min-height: 74px;
+    resize: vertical;
+    background: var(--panel);
+    border: 1px solid var(--panel-edge);
+    border-radius: 8px;
+    padding: 10px 12px;
+    color: var(--text);
+  }
+  textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+  .banner {
+    display: none;
+    border-radius: 8px;
+    padding: 10px 14px;
+    font-size: 13.5px;
+    border: 1px solid;
+  }
+  .banner.show { display: block; }
+  .banner.warn { background: #2b2110; border-color: #5c4413; color: #f0c674; }
+  .banner.err { background: #2d1417; border-color: #5d1a1f; color: #ffb3ab; }
+  .outwrap {
+    position: relative;
+    flex: 1;
+    min-height: 260px;
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--panel-edge);
+    border-radius: 10px;
+    background: #0a0d12;
+    overflow: hidden;
+  }
+  .bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 14px;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--panel-edge);
+    background: var(--panel);
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+  .bar .spacer { flex: 1; }
+  .status { display: inline-flex; align-items: center; gap: 7px; font-weight: 600; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
+  .status.running .dot { background: var(--accent); animation: pulse 1.1s ease-in-out infinite; }
+  .status.ok .dot { background: var(--ok); }
+  .status.bad .dot { background: var(--err); }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .25; } }
+  .toggle {
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--muted);
+    background: transparent;
+    border: 1px solid var(--panel-edge);
+    border-radius: 6px;
+    padding: 4px 9px;
+  }
+  .toggle[aria-pressed=true] { color: var(--text); border-color: var(--muted); }
+  pre {
+    margin: 0;
+    flex: 1;
+    overflow: auto;
+    padding: 14px 16px 22px;
+    font: 12.5px/1.55 var(--mono);
+    white-space: pre;
+    tab-size: 4;
+    color: #d5dde6;
+  }
+  pre.wrap { white-space: pre-wrap; word-break: break-word; }
+  .l-line { color: #d5dde6; }
+  .l-stderr { color: #ff9a92; }
+  .l-sys { color: var(--faint); font-style: italic; }
+  .l-head { color: #9ecbff; font-weight: 600; }
+  .l-agent { color: #d2a8ff; }
+  .l-final { color: #56d364; font-weight: 600; }
+  .l-exit-ok { color: var(--ok); margin-top: 6px; }
+  .l-exit-bad { color: var(--err); margin-top: 6px; }
+  .empty { color: var(--faint); font-style: italic; }
+  footer { color: var(--faint); font-size: 12px; padding: 0 2px; }
+  footer code { color: var(--muted); }
+  @media (max-width: 640px) {
+    header, main { padding-left: 16px; padding-right: 16px; }
+    main { padding-top: 14px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1><span>●</span> Crew</h1>
+  <p>Two CrewAI agents, one after the other, writing a reply to your message.</p>
+  <nav><a href="/">Triage</a><a href="/fanout">Fan-out</a></nav>
+</header>
+
+<main>
+  <div id="banner" class="banner"></div>
+
+  <textarea id="message" maxlength="2000" spellcheck="false"
+            placeholder="Message for the crew to reply to, e.g. “A passenger asks: my flight SQ 638 lands at 6pm, can I move my 6:15 pickup to 7pm?”"></textarea>
+
+  <div class="row">
+    <button id="run" class="primary">Run the crew</button>
+    <span class="hint" id="quota"></span>
+  </div>
+
+  <div class="outwrap">
+    <div class="bar">
+      <span id="status" class="status idle"><span class="dot"></span><span id="statusText">Idle</span></span>
+      <span id="meta"></span>
+      <span class="spacer"></span>
+      <button id="wrapToggle" class="toggle" aria-pressed="false" title="Wrap long lines">Wrap</button>
+      <button id="clear" class="toggle" title="Clear the output">Clear</button>
+    </div>
+    <pre id="out"><span class="empty">The crew's output appears here, line by line, as it runs.</span></pre>
+  </div>
+
+  <footer>
+    <span id="crewNote">crewai</span> — the writer drafts a reply, then the checker
+    approves it or rewrites it. Both agents read the same LLM settings as the Fan-out page.
+  </footer>
+</main>
+
+<script>
+(() => {
+  "use strict";
+
+  const $ = (id) => document.getElementById(id);
+  const out = $("out");
+  const statusEl = $("status");
+  const statusText = $("statusText");
+  const meta = $("meta");
+  const banner = $("banner");
+  const runBtn = $("run");
+  const message = $("message");
+  const quota = $("quota");
+
+  let cfg = null;
+  let running = false;
+  let wrapped = false;
+  let atBottom = true;
+
+  out.addEventListener("scroll", () => {
+    atBottom = out.scrollHeight - out.scrollTop - out.clientHeight < 40;
+  });
+
+  $("wrapToggle").addEventListener("click", (e) => {
+    wrapped = !wrapped;
+    out.classList.toggle("wrap", wrapped);
+    e.currentTarget.setAttribute("aria-pressed", String(wrapped));
+  });
+
+  $("clear").addEventListener("click", () => {
+    if (running) return;
+    out.replaceChildren();
+    meta.textContent = "";
+  });
+
+  function setStatus(kind, text) {
+    statusEl.className = "status " + kind;
+    statusText.textContent = text;
+  }
+
+  function showBanner(kind, text) {
+    banner.className = "banner show " + kind;
+    banner.textContent = text;
+  }
+  function hideBanner() { banner.className = "banner"; banner.textContent = ""; }
+
+  function setRunning(value) {
+    running = value;
+    runBtn.disabled = value || !cfg || !cfg.llm_configured || cfg.runs_remaining <= 0;
+    runBtn.textContent = value ? "Running…" : "Run the crew";
+  }
+
+  function appendLine(text, kind) {
+    const line = document.createElement("div");
+    if (kind === "sys") line.className = "l-sys";
+    else if (kind === "stderr") line.className = "l-stderr";
+    else if (/CrewAI .* — two agents/.test(text)) line.className = "l-head";
+    else if (/Agent: Reply|🤖 Agent Started|Agent Final Answer/.test(text)) line.className = "l-agent";
+    else if (/Nanyang Limousine — crew result/.test(text)) line.className = "l-final";
+    else line.className = "l-line";
+    line.textContent = text.length ? text : " ";
+    out.appendChild(line);
+    if (atBottom) out.scrollTop = out.scrollHeight;
+  }
+
+  async function loadConfig() {
+    try {
+      const r = await fetch("/api/crew/config", { cache: "no-store" });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      cfg = await r.json();
+    } catch (err) {
+      setStatus("bad", "Unavailable");
+      showBanner("err", "Could not reach the backend (" + err.message + "). Reload the page.");
+      runBtn.disabled = true;
+      return;
+    }
+    $("crewNote").textContent = cfg.crewai_version
+      ? "crewai " + cfg.crewai_version + " (pinned " + cfg.pinned_version + ")"
+      : "crewai is not installed";
+    if (!cfg.llm_configured) {
+      showBanner("warn",
+        "No LLM is configured for this environment, so the crew has nothing to call. " +
+        "Set LLM_BASE_URL and LLM_API_KEY (or the ANTHROPIC_* gateway variables), then reload.");
+      quota.textContent = "";
+      runBtn.disabled = true;
+      setStatus("idle", "Needs configuration");
+      return;
+    }
+    if (cfg.crewai_version && cfg.crewai_version !== cfg.pinned_version) {
+      showBanner("warn",
+        "crewai " + cfg.crewai_version + " is installed, but this app pins " +
+        cfg.pinned_version + ". The run will refuse until the version matches.");
+    }
+    updateQuota();
+    setStatus("idle", "Ready");
+    setRunning(false);
+  }
+
+  function updateQuota() {
+    if (!cfg) return;
+    const left = cfg.runs_remaining;
+    quota.textContent = left > 0
+      ? left + " of " + cfg.runs_per_hour + " runs left this hour"
+      : "Hourly limit reached — try again in " + Math.ceil(cfg.reset_in_seconds / 60) + " min";
+  }
+
+  async function refreshQuota() {
+    try {
+      const r = await fetch("/api/crew/config", { cache: "no-store" });
+      if (r.ok) { cfg = await r.json(); updateQuota(); setRunning(running); }
+    } catch (_) { /* keep the old numbers */ }
+  }
+
+  function resetOutput() {
+    out.replaceChildren();
+    meta.textContent = "";
+  }
+
+  runBtn.addEventListener("click", async () => {
+    if (running) return;
+    const text = message.value.trim();
+    if (!text) {
+      showBanner("warn", "Type a message for the crew first.");
+      message.focus();
+      return;
+    }
+    hideBanner();
+    resetOutput();
+    setRunning(true);
+    setStatus("running", "Running");
+    meta.textContent = "on " + (cfg && cfg.model ? cfg.model : "the model");
+
+    let exitSeen = false;
+    const started = performance.now();
+
+    try {
+      const resp = await fetch("/api/crew/runs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: text }),
+      });
+      if (!resp.ok) {
+        let detail = "HTTP " + resp.status;
+        try {
+          const j = await resp.json();
+          if (j && j.detail) detail = typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail);
+        } catch (_) { /* keep the status line */ }
+        throw new Error(detail);
+      }
+
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let split;
+        while ((split = buffer.indexOf("\n\n")) !== -1) {
+          const frame = buffer.slice(0, split);
+          buffer = buffer.slice(split + 2);
+          for (const raw of frame.split("\n")) {
+            if (!raw.startsWith("data: ")) continue;
+            let evt;
+            try { evt = JSON.parse(raw.slice(6)); } catch (_) { continue; }
+            switch (evt.type) {
+              case "line":
+                appendLine(evt.text, "line");
+                break;
+              case "stderr":
+                appendLine(evt.text, "stderr");
+                break;
+              case "error":
+                appendLine("✕ " + evt.message, "stderr");
+                setStatus("bad", "Problem");
+                break;
+              case "exit": {
+                exitSeen = true;
+                const ok = evt.exit_code === 0 && !evt.timed_out;
+                appendLine(
+                  (ok ? "✓ done" : "✕ exited " + evt.exit_code) + " — " +
+                  evt.elapsed_seconds + "s" +
+                  (evt.timed_out ? " (stopped at the time limit)" : ""),
+                  "sys"
+                );
+                const cls = ok ? "l-exit-ok" : "l-exit-bad";
+                out.lastChild.className = cls;
+                setStatus(ok ? "ok" : "bad", ok ? "Done" : "Exited " + evt.exit_code);
+                meta.textContent = evt.elapsed_seconds + "s";
+                break;
+              }
+            }
+          }
+        }
+      }
+    } catch (err) {
+      appendLine("✕ " + err.message, "stderr");
+      setStatus("bad", "Failed");
+      meta.textContent = ((performance.now() - started) / 1000).toFixed(1) + "s";
+    } finally {
+      setRunning(false);
+      refreshQuota();
+      if (!exitSeen && statusEl.classList.contains("running")) {
+        setStatus("bad", "Stream ended");
+      }
+    }
+  });
+
+  message.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+      e.preventDefault();
+      runBtn.click();
+    }
+  });
+
+  loadConfig();
+})();
+</script>
+</body>
+</html>

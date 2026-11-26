@@ -34,6 +34,31 @@ limit); `main.py` only adds the three `/api/fanout/*` routes and `/fanout`.
 Tests: `.venv/bin/python -m pytest tests -q` (no model is called; a fake LLM
 stands in). `pytest` is not in `requirements.txt` — it is only needed locally.
 
+## Crew page (`/crew`)
+
+A third demo: a two-agent CrewAI crew — a **reply writer**, then a **reply
+checker** that approves or rewrites the draft — run sequentially on one message
+the reader types, with the crew's verbose console output streamed line by line.
+
+- **`crewai==1.15.44` is pinned in `requirements.txt`**, and `crew.PINNED_CREWAI`
+  and `main.CREW_PINNED_VERSION` carry the same string. `crew.py` refuses to run on
+  any other version and `/api/crew/config` reports a mismatch, so a drifted install
+  fails loudly. `tests/test_crew.py` checks all three agree. Do not bump one alone.
+- crewai pins **`pydantic<2.13`**, which pulls the whole app down from 2.14 to
+  2.12. fastapi is fine on both; check that before raising the crewai pin.
+- The crew runs as a **subprocess** (`sys.executable -u crew.py`), the same pattern
+  as `limo_jev.py`. The message goes in on **stdin**, never on the command line, so
+  it cannot show up in a process list.
+- The LLM comes from `fanout.llm_settings()` — the same environment as the
+  Fan-out page, not a second configuration. `crew.py` builds it natively
+  (`provider="openai"` + `base_url=settings.openai_base_url`) because crewai's
+  LiteLLM path cannot infer a provider from a gateway model name like
+  `alibaba/deepseek-v4.1-flash`.
+- `OTEL_SDK_DISABLED`, `CREWAI_TRACING_ENABLED=false` and
+  `CREWAI_DISABLE_VERSION_CHECK` are set before crewai is imported: without them
+  every verbose run traces to telemetry.crewai.com and checks PyPI.
+- 20 runs per rolling hour, one at a time, same `RateLimiter` as Fan-out.
+
 <!-- BEGIN substrait-app contract (v7) — managed by the substrait plugin (link/deploy); edits inside this block are overwritten on update. Delete the whole block to opt out. -->
 ## Substrait deployment
 
