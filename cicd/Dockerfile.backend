@@ -1,0 +1,22 @@
+# Backend image for Jev Triage. Built from the REPO ROOT, so COPY paths are
+# repo-relative. Contract: EXPOSE 8000, serve GET /health, API under /api.
+#
+# The backend container runs with ALL Linux capabilities dropped. uvicorn needs
+# no capabilities, so a plain python slim image is fine.
+FROM python:3.12-slim
+# Apply the distro's outstanding security updates on every build — the platform
+# scans OS packages and blocks promotion on findings that have a published fix.
+# Keep directly under FROM: its cache key is the base image digest.
+RUN apt-get update \
+ && apt-get upgrade -y \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY backend/requirements.txt .
+# Wheels-only: fail fast and legibly rather than dying in a source build on this
+# compiler-less slim image.
+RUN pip install --no-cache-dir --only-binary=:all: -r requirements.txt
+COPY backend/ .
+# The page runs the shipped script as a subprocess; -u is set by the app, so
+# output arrives line by line as the script prints it.
+EXPOSE 8000
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]

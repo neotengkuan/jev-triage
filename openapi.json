@@ -1,0 +1,145 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Jev Triage",
+    "version": "1.0.0",
+    "description": "Runs the Nanyang Limousine Jev traffic-light script (limo_jev.py) as a subprocess and streams its verbose stdout/stderr to the browser as Server-Sent Events. The script itself, not this API, holds the questions, thresholds and reasons."
+  },
+  "paths": {
+    "/health": {
+      "get": {
+        "summary": "Readiness probe: 200 whenever the process is serving.",
+        "tags": ["platform"],
+        "responses": {
+          "200": {
+            "description": "The process is up.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["status"],
+                  "properties": {
+                    "status": { "type": "string", "enum": ["ok"] }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/config": {
+      "get": {
+        "summary": "What the page needs to draw itself: whether the key is set, the script name, and the test-suite size. Carries no secret, only a boolean.",
+        "tags": ["triage"],
+        "responses": {
+          "200": {
+            "description": "Page configuration.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Config" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runs": {
+      "post": {
+        "summary": "Start the triage script and stream its output as Server-Sent Events (line, stderr, exit, error).",
+        "tags": ["triage"],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/RunRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "An open text/event-stream. Each `data:` frame is one JSON object with a `type` field of `line`, `stderr`, `exit` or `error`.",
+            "content": {
+              "text/event-stream": {
+                "schema": { "$ref": "#/components/schemas/RunEvent" }
+              }
+            }
+          },
+          "409": {
+            "description": "A run is already in progress.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is contradictory or empty (e.g. `draft` without `message`).",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "503": {
+            "description": "TYPESAFE_API_KEY is not set for this environment.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Config": {
+        "type": "object",
+        "required": ["key_configured", "script", "test_case_count", "max_run_seconds", "busy"],
+        "properties": {
+          "key_configured": { "type": "boolean", "description": "Whether TYPESAFE_API_KEY is set for this environment." },
+          "script": { "type": "string", "description": "Filename of the script that runs." },
+          "test_case_count": { "type": "integer", "description": "Messages in the built-in test suite." },
+          "max_run_seconds": { "type": "integer", "description": "Watchdog limit for one run." },
+          "busy": { "type": "boolean", "description": "Whether a run is in progress right now." }
+        }
+      },
+      "RunRequest": {
+        "type": "object",
+        "properties": {
+          "message": {
+            "type": ["string", "null"],
+            "maxLength": 2000,
+            "description": "Classify just this message. Omit it to run the built-in test suite."
+          },
+          "draft": {
+            "type": "boolean",
+            "default": false,
+            "description": "Treat a complete booking draft as existing. Only meaningful with `message`; the test suite carries its own draft setting per case."
+          }
+        }
+      },
+      "RunEvent": {
+        "type": "object",
+        "required": ["type"],
+        "properties": {
+          "type": { "type": "string", "enum": ["line", "stderr", "exit", "error"] },
+          "text": { "type": "string", "description": "For `line` and `stderr`: one line of output with its line ending removed." },
+          "message": { "type": "string", "description": "For `error`: a problem starting, timing out or reading the run." },
+          "exit_code": { "type": "integer", "description": "For `exit`: the script's exit status." },
+          "elapsed_seconds": { "type": "number", "description": "For `exit`: wall time of the run." },
+          "timed_out": { "type": "boolean", "description": "For `exit`: true when the watchdog stopped the run." }
+        }
+      },
+      "Error": {
+        "type": "object",
+        "required": ["detail"],
+        "properties": {
+          "detail": { "type": "string" }
+        }
+      }
+    }
+  }
+}
