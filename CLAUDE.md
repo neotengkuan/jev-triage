@@ -120,6 +120,23 @@ stdin, same as `crew.py`), with pure logic split out so it is testable:
   and the SSE surface. No test calls a model or Jev.
 
 <!-- BEGIN substrait-app contract (v7) — managed by the substrait plugin (link/deploy); edits inside this block are overwritten on update. Delete the whole block to opt out. -->
+## Sample / Live bookings (since 1 Dec 2026)
+
+The Triage Crew page has a **Bookings: Sample / Live** switch (`source` in `POST /api/triage/runs`, default
+`sample`). Live makes `triage.load_bookings()` read the booking app's `GET /api/internal/triage-bookings`
+(`TRIAGE_LIVE_URL`, header `X-Crew-Token: CREW_LOOKUP_TOKEN`) once per run instead of `data/bookings.json`.
+The booking app (`neotengkuan/nanyanglimousine-substrait`, `backend/triage_feed.py`) returns rows in the
+sample file's exact shape, so the lookup, privacy and code checks are unchanged. If the booking app does not
+answer, the run stops with an error rather than reporting "no booking found". `/api/triage/config` reports
+`live_available`. Tests: `tests/test_live_bookings.py` (a local HTTP server stands in for the booking app).
+
+## AWS deployment (since 1 Dec 2026)
+
+Runs as the `crew` box on the booking app's Lightsail server at `https://crew.nanyanglimousine.com`, behind a
+staff login (Caddy basic auth; `deploy/aws/set_crew_login.sh` in the booking app repo). A push to `main` here
+is picked up by that server within 5 minutes (`deploy/aws/sync.sh` in the booking app repo). The LLM is
+OpenRouter (`LLM_BASE_URL=https://openrouter.ai/api`: the app adds `/v1` itself) with the booking app's key.
+
 ## Substrait deployment
 
 **Linked app:** `jev-triage` — https://jev-triage.dev.sctp-dsai-2.apps.pluto.substrait.build

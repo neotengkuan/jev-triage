@@ -814,6 +814,10 @@ class TriageConfig(BaseModel):
         description="Seconds until the oldest run leaves the window (0 when empty)."
     )
     busy: bool = Field(description="Whether a run is in progress right now.")
+    live_available: bool = Field(
+        default=False,
+        description="Whether the Live switch can read bookings from the booking app on this server.",
+    )
     sample_messages: list[dict[str, str]] = Field(
         description="The made-up sample messages, for the page's picker."
     )
@@ -847,6 +851,7 @@ def triage_config() -> TriageConfig:
         runs_remaining=remaining,
         reset_in_seconds=int(reset_in),
         busy=_triage_busy,
+        live_available=_triage_live_configured(),
         sample_messages=samples,
     )
 
@@ -861,6 +866,10 @@ class TriageRunRequest(BaseModel):
         default=None,
         max_length=40,
         description="Run one of the sample messages from data/messages.json.",
+    )
+    source: Literal["sample", "live"] = Field(
+        default="sample",
+        description="Where the clerk looks bookings up: the made-up sample file, or the booking app.",
     )
 
 
@@ -908,6 +917,11 @@ def triage_run(req: TriageRunRequest) -> StreamingResponse:
                 f"crewai=={CREW_PINNED_VERSION}; check the deploy requirements."
             ),
         )
+    if req.source == "live" and not _triage_live_configured():
+        raise HTTPException(
+            status_code=503,
+            detail="Live bookings are not set up on this server (TRIAGE_LIVE_URL, CREW_LOOKUP_TOKEN).",
+        )
     if _triage_busy:
         raise HTTPException(
             status_code=409,
@@ -926,7 +940,7 @@ def triage_run(req: TriageRunRequest) -> StreamingResponse:
     _triage_busy = True
 
     return StreamingResponse(
-        _triage_stream(message),
+        _triage_stream(message, req.source),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache, no-transform",
@@ -946,7 +960,12 @@ def _sample_message(sample_id: str) -> str | None:
     return None
 
 
-async def _triage_stream(message: str) -> AsyncIterator[str]:
+def _triage_live_configured() -> bool:
+    return bool(os.environ.get("TRIAGE_LIVE_URL", "").strip()
+                and os.environ.get("CREW_LOOKUP_TOKEN", "").strip())
+
+
+async def _triage_stream(message: str, source: str = "sample") -> AsyncIterator[str]:
     """Run triage.py and forward its stdout/stderr, exactly as _crew_stream does.
 
     Its stdout lines that are JSON objects with a `type` of `trace` or `record`
@@ -955,6 +974,7 @@ async def _triage_stream(message: str) -> AsyncIterator[str]:
     """
     global _triage_busy
     env = dict(os.environ)
+    env["TRIAGE_BOOKINGS"] = "live" if source == "live" else "sample"
     started = time.monotonic()
     queue: asyncio.Queue[str | None] = asyncio.Queue()
     timed_out = False

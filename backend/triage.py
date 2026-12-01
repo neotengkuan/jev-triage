@@ -74,7 +74,50 @@ INTENTS = (
 # --------------------------------------------------------------------------
 
 
+# Where the clerk's bookings come from. "sample" is the made-up file above; "live" asks the booking app
+# (nanyanglimousine-substrait, backend/triage_feed.py) over the server's private network. The page's
+# Sample / Live switch sets TRIAGE_BOOKINGS for one run; the live rows have the sample file's exact shape.
+SOURCE_ENV = "TRIAGE_BOOKINGS"
+LIVE_URL_ENV = "TRIAGE_LIVE_URL"
+LIVE_TOKEN_ENV = "CREW_LOOKUP_TOKEN"
+_live_cache: list[dict] | None = None
+
+
+def bookings_source() -> str:
+    return "live" if os.environ.get(SOURCE_ENV, "").strip().lower() == "live" else "sample"
+
+
+def live_configured() -> bool:
+    return bool(os.environ.get(LIVE_URL_ENV, "").strip() and os.environ.get(LIVE_TOKEN_ENV, "").strip())
+
+
+def load_live_bookings(timeout: float = 10.0) -> list[dict]:
+    """The booking app's recent bookings, once per run. Raises RuntimeError rather than guessing."""
+    global _live_cache
+    if _live_cache is not None:
+        return _live_cache
+    import urllib.request
+
+    url = os.environ.get(LIVE_URL_ENV, "").strip()
+    token = os.environ.get(LIVE_TOKEN_ENV, "").strip()
+    if not (url and token):
+        raise RuntimeError("live bookings are not configured (TRIAGE_LIVE_URL, CREW_LOOKUP_TOKEN)")
+    request = urllib.request.Request(url, headers={"X-Crew-Token": token, "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 - fixed internal URL
+            data = json.load(response)
+    except Exception as exc:  # noqa: BLE001 - any failure means "no live data", said plainly
+        raise RuntimeError(f"the booking app did not answer ({type(exc).__name__})") from exc
+    rows = data.get("bookings") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        raise RuntimeError("the booking app sent an unexpected answer")
+    _live_cache = [r for r in rows if isinstance(r, dict)]
+    return _live_cache
+
+
 def load_bookings(path: str = BOOKINGS_PATH) -> list[dict]:
+    if path == BOOKINGS_PATH and bookings_source() == "live":
+        return load_live_bookings()
     with open(path, encoding="utf-8") as f:
         return json.load(f)
 
@@ -1228,6 +1271,17 @@ def main() -> int:
         print(f"error: the message is longer than {MAX_MESSAGE_CHARS} characters.",
               file=sys.stderr)
         return 2
+
+    if bookings_source() == "live":
+        try:
+            live = load_bookings()
+        except RuntimeError as exc:
+            print(f"error: live bookings are unavailable: {exc}. Switch to Sample, or try again.",
+                  file=sys.stderr)
+            return 2
+        print(f"Bookings: live, {len(live)} recent bookings from the booking app.", flush=True)
+    else:
+        print("Bookings: sample (made up, no real customer).", flush=True)
 
     started = time.monotonic()
     now = singapore_now()
