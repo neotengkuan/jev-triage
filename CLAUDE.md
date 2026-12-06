@@ -70,7 +70,7 @@ stdin, same as `crew.py`), with pure logic split out so it is testable:
 |---|---|
 | Booking lookup, `booking_facts()`, the round loop | `triage.py` |
 | Word/phone/price/date checks, `parse_verdict()` | `checks.py` |
-| Sample data (made up — no real customers) | `data/bookings.json`, `data/messages.json`, `data/fares.json` |
+| Made-up rows for the tests only (no real customers) | `tests/data/bookings.json`, `tests/data/messages.json` |
 
 - **Routing uses the real script.** `triage.route()` imports `limo_jev` and calls
   `ask_jev` — the audited file is not reimplemented. Below
@@ -89,16 +89,15 @@ stdin, same as `crew.py`), with pure logic split out so it is testable:
   customer already gave is visible and harmless, missing one is not. Watch the
   place patterns — inside an `re.IGNORECASE` regex a bare `[A-Z]` matches any
   letter, which once read "to book a car" as a drop-off; `(?-i:...)` guards it.
-- **Fares are live first (6 Dec 2026).** `fare_for()` sends the message's "from X to Y" and car to the
-  chatbot's own `POST {CHAT_API_URL}/quote` (header `x-api-key: CHAT_API_KEY`, both already in the booking
-  app's `app.env`): knowledge.json prices plus Google road distance. The reply must state that total exactly
-  (`live_total` check) and may state only amounts in the breakdown. With no route, no settings or no answer,
-  the made-up `data/fares.json` below is the fallback.
-- **Only `booking` and `fare_question` skip the lookup.** `fare_question` quotes from
-  `data/fares.json` and nowhere else: a "from S$…" price plus "the final fare is
-  confirmed on booking", or — if the route or car is not in the table — "our staff
-  will quote" and no number at all. `check_fare_reply` allows exactly the table
-  amount, so a model rounding S$88 to S$90 fails.
+- **Fares come only from the chatbot's price engine (6 Dec 2026).** `fare_for()` reads the pickup and
+  stops in code ("from X to Y"), or, when the message has no "to", asks the model for the two place names
+  (`route_by_model`, which may only return places written in the message). It sends them and the car to the
+  chatbot's `POST {CHAT_API_URL}/quote` (header `x-api-key: CHAT_API_KEY`, both in the booking app's
+  `app.env`): knowledge.json prices, the 37,000-place resolver and Google road distance. The reply must state
+  that total exactly (`live_total`) and may state only amounts in the breakdown. There is **no price table**:
+  with no route or no answer, the reply states no price and says staff will quote. The owner asked that no
+  made-up data be used (6 Dec 2026): do not add a fares file back.
+- **Only `booking` and `fare_question` skip the booking lookup.**
 - **Privacy.** Anyone can type a reference. `phone_matches_booking()` decides whether
   the sender has shown they are the passenger; if not, `verify_reference()` returns
   locked-down facts with no name, phone, fare or time, and the reply may only say the
@@ -125,15 +124,13 @@ stdin, same as `crew.py`), with pure logic split out so it is testable:
   and the SSE surface. No test calls a model or Jev.
 
 <!-- BEGIN substrait-app contract (v7) — managed by the substrait plugin (link/deploy); edits inside this block are overwritten on update. Delete the whole block to opt out. -->
-## Sample / Live bookings (since 1 Dec 2026)
+## Live bookings only (since 6 Dec 2026)
 
-The Triage Crew page has a **Bookings: Sample / Live** switch (`source` in `POST /api/triage/runs`, default
-`sample`). Live makes `triage.load_bookings()` read the booking app's `GET /api/internal/triage-bookings`
-(`TRIAGE_LIVE_URL`, header `X-Crew-Token: CREW_LOOKUP_TOKEN`) once per run instead of `data/bookings.json`.
-The booking app (`neotengkuan/nanyanglimousine-substrait`, `backend/triage_feed.py`) returns rows in the
-sample file's exact shape, so the lookup, privacy and code checks are unchanged. If the booking app does not
-answer, the run stops with an error rather than reporting "no booking found". `/api/triage/config` reports
-`live_available`. Tests: `tests/test_live_bookings.py` (a local HTTP server stands in for the booking app).
+The clerk reads bookings only from the booking app's `GET /api/internal/triage-bookings` (`TRIAGE_LIVE_URL`,
+header `X-Crew-Token: CREW_LOOKUP_TOKEN`), once per run. The page has no made-up sample messages and no Sample
+switch; staff type the customer's real message. If the booking app does not answer, the run stops with an
+error rather than reporting "no booking found". The made-up rows the tests need live in `tests/data/`.
+Tests: `tests/test_live_bookings.py`, `tests/test_live_quote.py` (local HTTP servers stand in).
 
 ## AWS deployment (since 1 Dec 2026)
 

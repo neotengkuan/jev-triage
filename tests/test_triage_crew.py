@@ -23,7 +23,7 @@ import fanout  # noqa: E402
 import main  # noqa: E402
 import triage  # noqa: E402
 
-BOOKINGS = triage.load_bookings(str(ROOT / "backend" / "data" / "bookings.json"))
+BOOKINGS = triage.load_bookings(str(ROOT / "tests" / "data" / "bookings.json"))
 
 
 FACTS = triage.booking_facts(BOOKINGS[0])  # NYL-8842
@@ -46,7 +46,7 @@ def test_ten_sample_bookings_are_made_up_and_complete() -> None:
 
 
 def test_there_are_sample_messages() -> None:
-    with open(ROOT / "backend" / "data" / "messages.json", encoding="utf-8") as f:
+    with open(ROOT / "tests" / "data" / "messages.json", encoding="utf-8") as f:
         messages = json.load(f)
     assert len(messages) == 22
     ids = [m["id"] for m in messages]
@@ -245,6 +245,8 @@ def client(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "sk-test")
     monkeypatch.setenv("ANTHROPIC_MODEL", "test-model")
     monkeypatch.setenv("TYPESAFE_API_KEY", "jev-test")
+    monkeypatch.setenv("TRIAGE_LIVE_URL", "http://booking-app.test/api/internal/triage-bookings")
+    monkeypatch.setenv("CREW_LOOKUP_TOKEN", "crew-test")
     main._triage_limiter = fanout.RateLimiter(
         limit=main.TRIAGE_RUNS_PER_HOUR, window_seconds=3600
     )
@@ -253,15 +255,15 @@ def client(monkeypatch: pytest.MonkeyPatch):
     main._triage_busy = False
 
 
-def test_config_lists_samples_and_settings(client: TestClient) -> None:
+def test_config_lists_settings_and_no_samples(client: TestClient) -> None:
     body = client.get("/api/triage/config").json()
     assert body["llm_configured"] is True
     assert body["jev_configured"] is True
     assert body["pinned_version"] == "1.15.44"
     assert body["router_min_confidence"] == 0.8
     assert body["max_rounds"] == 3
-    assert len(body["sample_messages"]) == 22
-    assert body["sample_messages"][0]["id"] == "m01"
+    assert body["sample_messages"] == []          # no made-up messages on the page (6 Dec 2026)
+    assert body["live_available"] is True
 
 
 def test_config_is_honest_when_jev_is_not_configured(
@@ -274,10 +276,6 @@ def test_config_is_honest_when_jev_is_not_configured(
 def test_run_needs_a_message_or_a_sample(client: TestClient) -> None:
     assert client.post("/api/triage/runs", json={}).status_code == 422
     assert client.post("/api/triage/runs", json={"message": "  "}).status_code == 422
-
-
-def test_run_refuses_an_unknown_sample_id(client: TestClient) -> None:
-    assert client.post("/api/triage/runs", json={"sample_id": "nope"}).status_code == 422
 
 
 def test_run_refuses_without_jev(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -341,19 +339,6 @@ def test_stream_forwards_trace_and_record_frames(
     assert any(f["type"] == "line" and f["text"] == "a plain line" for f in frames)
     assert any(f["type"] == "stderr" and "to stderr" in f["text"] for f in frames)
     assert frames[-1]["type"] == "exit" and frames[-1]["exit_code"] == 0
-
-
-def test_a_sample_id_resolves_to_its_message(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    script = _stub(tmp_path, "import sys\nprint('GOT:' + sys.stdin.read().strip())\n")
-    monkeypatch.setattr(main, "TRIAGE_SCRIPT", script)
-
-    with client.stream("POST", "/api/triage/runs", json={"sample_id": "m03"}) as r:
-        body = "".join(r.iter_text())
-    frames = [json.loads(l[6:]) for l in body.splitlines() if l.startswith("data: ")]
-    line = next(f for f in frames if f["type"] == "line")
-    assert "How much will it cost" in line["text"]
 
 
 def test_the_message_never_reaches_the_command_line() -> None:
@@ -632,42 +617,6 @@ def test_lost_item_facts_name_the_three_asks() -> None:
 # --------------------------------------------------------------------------
 
 
-def test_fares_table_has_the_routes_and_cars() -> None:
-    table = triage.load_fares()
-    assert set(table["fares"]) == {"airport_city", "airport_sentosa", "city_hourly"}
-    for route in table["fares"].values():
-        assert set(route) == {"Alphard", "Vellfire", "Mercedes V-Class"}, route
-
-
-@pytest.mark.parametrize(
-    "message,route,car,amount",
-    [
-        ("How much from Changi Airport to the city in an Alphard?", "airport_city", "Alphard", "88.00"),
-        ("airport to sentosa by vellfire", "airport_sentosa", "Vellfire", "125.00"),
-        ("hourly hire of a Mercedes V-Class", "city_hourly", "Mercedes V-Class", "110.00"),
-    ],
-)
-def test_fare_quote_matches_the_table(message, route, car, amount) -> None:
-    quote = triage.fare_quote(message, triage.load_fares())
-    assert (quote["route"], quote["car"], quote["amount"]) == (route, car, amount)
-
-
-def test_fare_quote_is_none_when_the_car_is_not_in_the_table() -> None:
-    quote = triage.fare_quote("How much from the airport in a Rolls-Royce?", triage.load_fares())
-    assert quote["amount"] is None
-
-
-def test_fare_quote_is_none_when_the_route_is_not_in_the_table() -> None:
-    quote = triage.fare_quote("How much from Jurong to the Zoo in an Alphard?", triage.load_fares())
-    assert quote["amount"] is None
-
-
-def test_fare_facts_offer_a_staff_quote_when_unmatched() -> None:
-    quote = triage.fare_quote("How much from Jurong to the Zoo in an Alphard?", triage.load_fares())
-    facts = triage.fare_facts(quote, triage.load_fares())
-    assert "no price" in facts.lower() and "staff will quote" in facts
-
-
 def test_fare_reply_passes_with_the_table_price_and_the_caveat() -> None:
     reply = (
         "A ride from the airport to the city in an Alphard is from S$88.00 per "
@@ -929,7 +878,7 @@ def test_every_final_record_carries_the_urgent_flag() -> None:
 
 
 def _samples() -> dict[str, dict]:
-    with open(ROOT / "backend" / "data" / "messages.json", encoding="utf-8") as f:
+    with open(ROOT / "tests" / "data" / "messages.json", encoding="utf-8") as f:
         return {m["id"]: m for m in json.load(f)}
 
 
@@ -954,14 +903,6 @@ def test_the_privacy_pair_differ_only_in_the_phone() -> None:
     samples = _samples()
     assert triage.phone_matches_booking(samples["m20"]["message"], BOOKINGS[0])
     assert not triage.phone_matches_booking(samples["m19"]["message"], BOOKINGS[0])
-
-
-def test_fares_file_is_made_up_and_complete() -> None:
-    table = triage.load_fares()
-    assert table["currency"] == "SGD"
-    for route, cars in table["fares"].items():
-        for car, amount in cars.items():
-            assert isinstance(amount, (int, float)) and amount > 0, (route, car)
 
 
 # --------------------------------------------------------------------------

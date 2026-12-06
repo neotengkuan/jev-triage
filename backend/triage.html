@@ -187,24 +187,12 @@
 
   <div id="banner" class="banner"></div>
 
-  <div class="row">
-    <select id="sample" aria-label="Sample message">
-      <option value="">— pick a sample message —</option>
-    </select>
-    <span class="hint" id="sampleHint"></span>
-  </div>
-
   <textarea id="message" maxlength="2000" spellcheck="false"
             placeholder="The customer's message, e.g. “Can you move my pick-up on Sunday night half an hour later? My number is 8456 7788.”"></textarea>
 
   <div class="row">
     <button id="run" class="primary">Run the triage crew</button>
-    <label class="hint" id="sourcebox" title="Where the booking clerk looks bookings up">Bookings:
-      <select id="source">
-        <option value="sample">Sample (made up)</option>
-        <option value="live" disabled>Live (booking app)</option>
-      </select>
-    </label>
+    <span class="hint" id="sourcebox" title="Where the booking clerk looks bookings up">Bookings: live (booking app) · fares: live quote</span>
     <span class="hint" id="quota"></span>
   </div>
 
@@ -236,7 +224,6 @@
   const banner = $("banner");
   const runBtn = $("run");
   const message = $("message");
-  const sample = $("sample");
   const quota = $("quota");
 
   let cfg = null;
@@ -401,13 +388,6 @@
       return;
     }
     $("threshold").textContent = cfg.router_min_confidence.toFixed(2);
-    for (const m of cfg.sample_messages) {
-      const opt = document.createElement("option");
-      opt.value = m.id;
-      opt.textContent = m.id + " · " + m.label;
-      sample.append(opt);
-    }
-    $("sampleHint").textContent = cfg.sample_messages.length + " made-up sample messages";
     if (!cfg.jev_configured) {
       showBanner("warn", "TYPESAFE_API_KEY is not set, so the router cannot ask Jev. Set it on the app's Settings page.");
     } else if (!cfg.llm_configured) {
@@ -415,9 +395,9 @@
     } else if (cfg.crewai_version && cfg.crewai_version !== cfg.pinned_version) {
       showBanner("warn", "crewai " + cfg.crewai_version + " is installed, but this app pins " + cfg.pinned_version + ".");
     }
-    const liveOpt = $("source").querySelector('option[value="live"]');
-    liveOpt.disabled = !cfg.live_available;
-    liveOpt.textContent = cfg.live_available ? "Live (booking app)" : "Live (not set up here)";
+    if (!cfg.live_available) {
+      showBanner("warn", "Live bookings are not set up on this server (TRIAGE_LIVE_URL, CREW_LOOKUP_TOKEN).");
+    }
     updateQuota();
     setStatus("idle", "Ready");
     setRunning(false);
@@ -437,16 +417,11 @@
     } catch (_) { /* keep the old numbers */ }
   }
 
-  sample.addEventListener("change", () => {
-    const chosen = cfg && cfg.sample_messages.find((m) => m.id === sample.value);
-    if (chosen) message.value = chosen.message;
-  });
-
   runBtn.addEventListener("click", async () => {
     if (running) return;
     const text = message.value.trim();
     if (!text) {
-      showBanner("warn", "Pick a sample or type a message first.");
+      showBanner("warn", "Type the customer's message first.");
       message.focus();
       return;
     }
@@ -463,7 +438,7 @@
       const resp = await fetch("/api/triage/runs", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: text, source: $("source").value }),
+        body: JSON.stringify({ message: text, source: "live" }),
       });
       if (!resp.ok) {
         let detail = "HTTP " + resp.status;

@@ -57,9 +57,10 @@ def fresh_cache(monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
 
-def test_sample_is_the_default(monkeypatch):
-    assert triage.bookings_source() == "sample"
-    assert any(b["reference"] == "NYL-8842" for b in triage.load_bookings())
+def test_live_is_the_only_source(monkeypatch):
+    assert triage.bookings_source() == "live"
+    assert triage.BOOKINGS_PATH is None
+    assert not (ROOT / "backend" / "data" / "bookings.json").exists()
 
 
 def test_live_reads_the_booking_app_with_the_token(monkeypatch, booking_app):
@@ -108,6 +109,7 @@ def test_live_is_refused_when_not_set_up(monkeypatch):
     assert r.status_code == 503 and "Live bookings" in r.json()["detail"]
 
 
-def test_the_page_has_the_switch():
+def test_the_page_has_no_made_up_samples():
     html = (ROOT / "backend" / "triage.html").read_text(encoding="utf-8")
-    assert 'id="source"' in html and "source: $(\"source\").value" in html
+    assert 'id="sample"' not in html and "Sample (made up)" not in html
+    assert 'source: "live"' in html

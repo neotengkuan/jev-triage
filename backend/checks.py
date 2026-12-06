@@ -387,7 +387,7 @@ def check_no_missed_pickup(reply: str) -> list[Check]:
 
 
 # --------------------------------------------------------------------------
-# The fare path — prices come from data/fares.json and nowhere else
+# The fare path — prices come only from the chatbot's live quote (knowledge.json + road distance)
 # --------------------------------------------------------------------------
 
 CONFIRMED_ON_BOOKING = re.compile(

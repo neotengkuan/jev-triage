@@ -56,7 +56,8 @@ from decimal import Decimal  # noqa: E402
 PINNED_CREWAI = "1.15.44"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-BOOKINGS_PATH = os.path.join(HERE, "data", "bookings.json")
+# Bookings come only from the booking app (6 Dec 2026). Made-up rows live in tests/data for the tests.
+BOOKINGS_PATH = None
 
 ROUTER_MIN_CONFIDENCE = 0.8
 MAX_ROUNDS = 3
@@ -84,7 +85,7 @@ _live_cache: list[dict] | None = None
 
 
 def bookings_source() -> str:
-    return "live" if os.environ.get(SOURCE_ENV, "").strip().lower() == "live" else "sample"
+    return "live"
 
 
 def live_configured() -> bool:
@@ -115,8 +116,9 @@ def load_live_bookings(timeout: float = 10.0) -> list[dict]:
     return _live_cache
 
 
-def load_bookings(path: str = BOOKINGS_PATH) -> list[dict]:
-    if path == BOOKINGS_PATH and bookings_source() == "live":
+def load_bookings(path: str | None = BOOKINGS_PATH) -> list[dict]:
+    """The booking app's bookings; a file only when a test passes one."""
+    if path is None:
         return load_live_bookings()
     with open(path, encoding="utf-8") as f:
         return json.load(f)
@@ -494,41 +496,31 @@ def find_by_flight(
 
 
 # --------------------------------------------------------------------------
-# Fares — quoted only from data/fares.json
+# Fares (6 Dec 2026) — priced only by the chatbot's own engine: knowledge.json prices, the
+# 37,000-place address resolver and Google road distance, through its POST /quote
+# (CHAT_API_URL + CHAT_API_KEY, already in the booking app's app.env). There is no price
+# table here: with no live quote, the reply states no price and says staff will quote.
 # --------------------------------------------------------------------------
 
-FARES_PATH = os.path.join(HERE, "data", "fares.json")
+QUOTE_URL_ENV = "CHAT_API_URL"
+QUOTE_KEY_ENV = "CHAT_API_KEY"
 
-
-def load_fares(path: str = FARES_PATH) -> dict:
-    with open(path, encoding="utf-8") as f:
-        return json.load(f)
-
-
-_FARE_ROUTES: tuple[tuple[str, re.Pattern], ...] = (
-    ("airport_sentosa", re.compile(
-        r"\bairport\b.*\bsentosa\b|\bsentosa\b.*\bairport\b", re.IGNORECASE)),
-    ("city_hourly", re.compile(
-        r"\b(?:per|an|by\s+the|each)\s+hour\b|\bhourly\b|\bhourly\s+hire\b"
-        r"|\bhire\s+(?:for|by)\s+(?:the\s+)?hour\b", re.IGNORECASE)),
-    ("airport_city", re.compile(
-        r"\bairport\b", re.IGNORECASE)),
-)
-
-# What the customer called the car, and the table's name for it. The template's
-# two cars plus the two the table has that the bookings do not.
+# What the customer called the car, and the chatbot's vehicle key for it.
 _FARE_CARS: tuple[tuple[str, re.Pattern], ...] = (
-    ("Mercedes V-Class", re.compile(r"v[\s-]?class|vito", re.IGNORECASE)),
+    ("Mercedes V-Class", re.compile(r"v[\s-]?class|vito|mercedes|benz", re.IGNORECASE)),
     ("Vellfire", re.compile(r"\bvellfire\b", re.IGNORECASE)),
     ("Alphard", re.compile(r"\balphard\b", re.IGNORECASE)),
 )
 
-
-def fare_route(message: str) -> str | None:
-    for key, pattern in _FARE_ROUTES:
-        if pattern.search(message or ""):
-            return key
-    return None
+# The chatbot's own "from X to Y" pattern (app/main.py ROUTE_EN / ROUTE_ZH).
+_ROUTE_EN = re.compile(r"\bfrom\s+(.+?)\s+to\s+(.+?)(?:[?.!]|$)", re.IGNORECASE)
+_ROUTE_ZH = re.compile(r"从(.+?)到(.+?)(?:[？?。！!]|多少|价格|$)")
+# Words after the destination that are not part of the place.
+_ROUTE_TAIL = re.compile(
+    r",|，|\s+(?:tomorrow|today|tonight|on|at|for|with|in\s+an?|by|using|this|next|around|about|how)\b"
+    r"|\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)\b|明天|今天|后天|早上|上午|中午|下午|晚上|凌晨|\d+\s*[位人]",
+    re.IGNORECASE)
+_ORIGIN_TAIL = re.compile(r"\s+(?:in\s+an?|by|using)\s+.*$", re.IGNORECASE)
 
 
 def fare_car(message: str) -> str | None:
@@ -538,57 +530,8 @@ def fare_car(message: str) -> str | None:
     return None
 
 
-def fare_quote(message: str, table: dict) -> dict:
-    """What the table can say about this message, and what it cannot.
-
-    Returns {"route", "car", "amount", "label", "basis"} on a match, and the
-    same shape with amount None when either is missing — in which case staff
-    quote, because a guessed fare is worse than no fare.
-    """
-    route = fare_route(message)
-    car = fare_car(message)
-    quote = {
-        "route": route,
-        "car": car,
-        "amount": None,
-        "label": None,
-        "basis": None,
-    }
-    if route is None or car is None:
-        return quote
-    amount = (table.get("fares", {}).get(route, {}) or {}).get(car)
-    if amount is None:
-        return quote
-    meta = (table.get("routes", {}) or {}).get(route, {}) or {}
-    quote.update(
-        amount=f"{Decimal(str(amount)):.2f}",
-        label=meta.get("label"),
-        basis=meta.get("basis"),
-    )
-    return quote
-
-
-# --------------------------------------------------------------------------
-# Live quote (6 Dec 2026): the chatbot's own price engine — knowledge.json prices and
-# Google road distance — through its POST /quote (CHAT_API_URL + CHAT_API_KEY, already in
-# the booking app's app.env). The made-up table above is only the fallback.
-# --------------------------------------------------------------------------
-
-QUOTE_URL_ENV = "CHAT_API_URL"
-QUOTE_KEY_ENV = "CHAT_API_KEY"
-
-# The chatbot's own "from X to Y" pattern (app/main.py ROUTE_EN / ROUTE_ZH).
-_ROUTE_EN = re.compile(r"\bfrom\s+(.+?)\s+to\s+(.+?)(?:[?.!]|$)", re.IGNORECASE)
-_ROUTE_ZH = re.compile(r"从(.+?)到(.+?)(?:[？?。！!]|多少|价格|$)")
-# Words after the destination that are not part of the place.
-_ROUTE_TAIL = re.compile(
-    r",|，|\s+(?:tomorrow|today|tonight|on|at|for|with|in\s+an?|by|using|this|next|around|about)\b"
-    r"|\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)\b|明天|今天|后天|早上|上午|中午|下午|晚上|凌晨|\d+\s*[位人]",
-    re.IGNORECASE)
-_ORIGIN_TAIL = re.compile(r"\s+(?:in\s+an?|by|using)\s+.*$", re.IGNORECASE)
-
-
 def route_from_text(message: str) -> tuple[str, list[str]] | None:
+    """'from X to Y (then Z)', read in code. None when the message has no 'to'."""
     m = _ROUTE_EN.search(message or "") or _ROUTE_ZH.search(message or "")
     if not m:
         return None
@@ -598,18 +541,66 @@ def route_from_text(message: str) -> tuple[str, list[str]] | None:
     return (origin, stops) if origin and stops else None
 
 
+ROUTE_PROMPT = (
+    "Read a limousine customer's message and return only JSON: "
+    '{"origin": "...", "destinations": ["..."]} using the place names exactly as the customer wrote '
+    "them (fix only obvious spacing). Pickup first, then each stop in order. If the message does not "
+    'name both a pickup and a drop-off, return {"origin": "", "destinations": []}. No other text.'
+)
+
+
+def route_by_model(message: str, timeout: float = 30.0) -> tuple[str, list[str]] | None:
+    """For messages without 'to' ('From Changi T1 Tuas checkpoint how much'): the model only
+    reads the two place names; the price still comes from the chatbot's engine."""
+    from fanout import llm_settings as _settings
+    import urllib.request
+
+    settings = _settings()
+    if settings is None:
+        return None
+    body = json.dumps({
+        "model": settings.model, "temperature": 0, "max_tokens": 1500,
+        "messages": [{"role": "system", "content": ROUTE_PROMPT},
+                     {"role": "user", "content": message[:600]}],
+    }).encode()
+    request = urllib.request.Request(settings.chat_completions_url, data=body, method="POST", headers={
+        "Authorization": f"Bearer {settings.api_key}", "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
+            text = json.load(response)["choices"][0]["message"]["content"] or ""
+        found = json.loads(text[text.index("{"): text.rindex("}") + 1])
+    except Exception:  # noqa: BLE001 - no route read: staff will quote
+        return None
+    origin = str(found.get("origin") or "").strip()
+    stops = [str(x).strip() for x in (found.get("destinations") or []) if str(x).strip()]
+    # Only places the customer actually wrote: a model cannot add one.
+    lowered = re.sub(r"\s+", " ", message.lower())
+    if not origin or not stops or any(re.sub(r"\s+", " ", p.lower()) not in lowered
+                                       for p in [origin, *stops]):
+        return None
+    return origin, stops
+
+
 def quote_configured() -> bool:
     return bool(os.environ.get(QUOTE_URL_ENV, "").strip() and os.environ.get(QUOTE_KEY_ENV, "").strip())
 
 
-def live_fare_quote(message: str, timeout: float = 25.0) -> dict | None:
-    """The chatbot's real quote for this message, or None (not configured, no route, no answer)."""
-    route = route_from_text(message)
-    if route is None or not quote_configured():
-        return None
+def _no_quote(route, car, why: str) -> dict:
+    return {"route": " → ".join([route[0], *route[1]]) if route else None, "car": car,
+            "amount": None, "label": None, "basis": None, "live": False, "why": why}
+
+
+def live_fare_quote(message: str, timeout: float = 25.0,
+                    route_reader=route_by_model) -> dict:
+    """The chatbot's real quote for this message; amount None (with `why`) when there is none."""
+    car = fare_car(message)
+    route = route_from_text(message) or route_reader(message)
+    if route is None:
+        return _no_quote(None, car, "the message does not name both a pickup and a drop-off")
+    if not quote_configured():
+        return _no_quote(route, car, "the chatbot's price engine is not set up here (CHAT_API_URL, CHAT_API_KEY)")
     import urllib.request
 
-    car = fare_car(message)
     vehicle = "mercedes_v_series" if car == "Mercedes V-Class" else "toyota_alphard_vellfire"
     body = json.dumps({"origin": route[0], "destinations": route[1], "vehicle": vehicle}).encode()
     url = os.environ[QUOTE_URL_ENV].strip().rstrip("/") + "/quote"
@@ -618,15 +609,16 @@ def live_fare_quote(message: str, timeout: float = 25.0) -> dict | None:
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 - fixed URL
             data = json.load(response)
-    except Exception:  # noqa: BLE001 - no live quote: fall back to the table / staff quote
-        return None
+    except Exception as exc:  # noqa: BLE001
+        return _no_quote(route, car, f"the chatbot's price engine did not answer ({type(exc).__name__})")
     if not isinstance(data, dict) or data.get("total_sgd") is None:
-        return None
+        return _no_quote(route, car, "the chatbot's price engine sent no total")
+    path = " → ".join([route[0], *route[1]])
     return {
-        "route": " → ".join([route[0], *route[1]]),
+        "route": path,
         "car": "Mercedes V-Class" if car == "Mercedes V-Class" else "Toyota Alphard / Vellfire",
         "amount": f"{Decimal(str(data['total_sgd'])):.2f}",
-        "label": " → ".join([route[0], *route[1]]),
+        "label": path,
         "basis": "per trip",
         "live": True,
         "service": data.get("service"),
@@ -637,6 +629,10 @@ def live_fare_quote(message: str, timeout: float = 25.0) -> dict | None:
 
 
 def live_fare_facts(quote: dict) -> str:
+    if not quote.get("live"):
+        return (f"No live quote: {quote.get('why') or 'no price'}.\n"
+                "Do not state any price. Say that our staff will quote, and ask for the pickup and "
+                "drop-off addresses if the message did not give both.")
     service = (quote.get("service") or "").replace("_", " ")
     rows = "\n".join(f"- {x['item']}: S${x['sgd']}" for x in quote["lines"])
     return (
@@ -649,35 +645,8 @@ def live_fare_facts(quote: dict) -> str:
 
 
 def fare_for(message: str) -> tuple[dict, str]:
-    """The fare and the clerk's facts: the live quote when possible, else the table."""
-    live = live_fare_quote(message)
-    if live is not None:
-        return live, live_fare_facts(live)
-    table = load_fares()
-    quote = fare_quote(message, table)
-    return quote, fare_facts(quote, table)
-
-
-def fare_facts(quote: dict, table: dict) -> str:
-    """The clerk's answer for a fare question: the table row, or that it has none."""
-    currency = table.get("currency", "SGD")
-    if quote["amount"] is not None:
-        return (
-            f"Fare table: {quote['label']}, {quote['car']}, "
-            f"from {currency} {quote['amount']} {quote['basis']}.\n"
-            "This is a starting price from the fare table. The final fare is "
-            "confirmed on booking."
-        )
-    missing = []
-    if quote["route"] is None:
-        missing.append("route")
-    if quote["car"] is None:
-        missing.append("car type")
-    return (
-        "The fare table has no price for this request "
-        f"(missing or unmatched: {', '.join(missing) or 'route and car'}).\n"
-        "Do not state any price. Say that our staff will quote."
-    )
+    quote = live_fare_quote(message)
+    return quote, live_fare_facts(quote)
 
 
 # --------------------------------------------------------------------------
@@ -831,7 +800,7 @@ def analyse(
     if plan is not None:
         facts = plan_facts(plan)
     elif intent == "fare_question" and fare is not None:
-        facts = live_fare_facts(fare) if fare.get("live") else fare_facts(fare, load_fares())
+        facts = live_fare_facts(fare)
     elif booking is None:
         facts = NO_BOOKING
     elif verified:
@@ -1024,17 +993,10 @@ def _intent_rules(intent: str, result: dict) -> str:
                 "without stating their amounts unless they are in the breakdown.\n"
                 "- Say the final fare is confirmed on booking.\n"
             )
-        if fare.get("amount") is not None:
-            return (
-                "Rules for a fare question:\n"
-                "- Quote the price from the fare table above as a starting "
-                "price: write it as “from S$...”. Do not change the amount.\n"
-                "- Say the final fare is confirmed on booking.\n"
-            )
         return (
             "Rules for a fare question:\n"
-            "- The fare table has no price for this route or car. State no "
-            "price at all. Say that our staff will quote.\n"
+            "- There is no live quote for this message. State no price at all. Say that our "
+            "staff will quote, and ask for the pickup and drop-off if the message did not give both.\n"
         )
 
     if intent == "lost_item":
@@ -1459,7 +1421,7 @@ def main() -> int:
     elif intent == "fare_question":
         fare, fare_text = fare_for(message)
         trace("fare", route=fare["route"], car=fare["car"], amount=fare["amount"],
-              source="live quote" if fare.get("live") else "fare table")
+              source="live quote" if fare.get("live") else (fare.get("why") or "no quote"))
         emit_record({"phase": "clerk", "intent": intent,
                      "confidence": round(confidence, 3),
                      "facts": fare_text,

@@ -774,7 +774,6 @@ def crew_page() -> HTMLResponse:
 
 TRIAGE_SCRIPT = HERE / "triage.py"
 TRIAGE_PAGE = HERE / "triage.html"
-TRIAGE_MESSAGES = HERE / "data" / "messages.json"
 
 TRIAGE_MAX_RUN_SECONDS = 420
 TRIAGE_MAX_MESSAGE_CHARS = 2000
@@ -828,15 +827,7 @@ def triage_config() -> TriageConfig:
     """What the Triage-crew page needs to draw itself. Carries no secret."""
     settings = fanout.llm_settings()
     remaining, reset_in = _triage_limiter.status()
-    try:
-        samples = json.loads(TRIAGE_MESSAGES.read_text(encoding="utf-8"))
-        samples = [
-            {"id": str(m.get("id", "")), "label": str(m.get("label", "")),
-             "message": str(m.get("message", ""))}
-            for m in samples if isinstance(m, dict) and m.get("message")
-        ]
-    except (OSError, ValueError):
-        samples = []
+    samples: list[dict[str, str]] = []      # no made-up messages (6 Dec 2026): staff type real ones
     return TriageConfig(
         llm_configured=settings is not None,
         jev_configured=bool(os.environ.get(API_KEY_ENV, "").strip()),
@@ -860,16 +851,11 @@ class TriageRunRequest(BaseModel):
     message: str | None = Field(
         default=None,
         max_length=TRIAGE_MAX_MESSAGE_CHARS,
-        description="The customer message. Omit it with `sample_id` to use a sample.",
+        description="The customer message.",
     )
-    sample_id: str | None = Field(
-        default=None,
-        max_length=40,
-        description="Run one of the sample messages from data/messages.json.",
-    )
-    source: Literal["sample", "live"] = Field(
-        default="sample",
-        description="Where the clerk looks bookings up: the made-up sample file, or the booking app.",
+    source: Literal["live"] = Field(
+        default="live",
+        description="Where the clerk looks bookings up: the booking app (the only source).",
     )
 
 
@@ -885,12 +871,10 @@ def triage_run(req: TriageRunRequest) -> StreamingResponse:
     global _triage_busy
 
     message = (req.message or "").strip()
-    if req.sample_id:
-        message = _sample_message(req.sample_id) or message
     if not message:
         raise HTTPException(
             status_code=422,
-            detail="Give a message, or a sample_id from /api/triage/config.",
+            detail="Type the customer's message.",
         )
     if fanout.llm_settings() is None:
         raise HTTPException(
@@ -917,7 +901,7 @@ def triage_run(req: TriageRunRequest) -> StreamingResponse:
                 f"crewai=={CREW_PINNED_VERSION}; check the deploy requirements."
             ),
         )
-    if req.source == "live" and not _triage_live_configured():
+    if not _triage_live_configured():
         raise HTTPException(
             status_code=503,
             detail="Live bookings are not set up on this server (TRIAGE_LIVE_URL, CREW_LOOKUP_TOKEN).",
@@ -950,22 +934,12 @@ def triage_run(req: TriageRunRequest) -> StreamingResponse:
     )
 
 
-def _sample_message(sample_id: str) -> str | None:
-    try:
-        for item in json.loads(TRIAGE_MESSAGES.read_text(encoding="utf-8")):
-            if isinstance(item, dict) and item.get("id") == sample_id:
-                return str(item.get("message", ""))
-    except (OSError, ValueError):
-        return None
-    return None
-
-
 def _triage_live_configured() -> bool:
     return bool(os.environ.get("TRIAGE_LIVE_URL", "").strip()
                 and os.environ.get("CREW_LOOKUP_TOKEN", "").strip())
 
 
-async def _triage_stream(message: str, source: str = "sample") -> AsyncIterator[str]:
+async def _triage_stream(message: str, source: str = "live") -> AsyncIterator[str]:
     """Run triage.py and forward its stdout/stderr, exactly as _crew_stream does.
 
     Its stdout lines that are JSON objects with a `type` of `trace` or `record`
@@ -974,7 +948,7 @@ async def _triage_stream(message: str, source: str = "sample") -> AsyncIterator[
     """
     global _triage_busy
     env = dict(os.environ)
-    env["TRIAGE_BOOKINGS"] = "live" if source == "live" else "sample"
+    env["TRIAGE_BOOKINGS"] = "live"
     started = time.monotonic()
     queue: asyncio.Queue[str | None] = asyncio.Queue()
     timed_out = False

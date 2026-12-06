@@ -65,10 +65,53 @@ def test_live_quote_uses_the_chatbot(chat_api):
     assert "Total: S$95.00" in facts and "Google road distance" in facts and "confirmed on booking" in facts
 
 
-def test_falls_back_to_the_table_without_the_chatbot(monkeypatch):
+def test_no_price_at_all_without_the_chatbot(monkeypatch):
     monkeypatch.delenv("CHAT_API_URL", raising=False)
     fare, facts = triage.fare_for(MESSAGE)
-    assert not fare.get("live")
+    assert not fare["live"] and fare["amount"] is None
+    assert "Do not state any price" in facts and "staff will quote" in facts
+
+
+def test_no_made_up_fare_table():
+    assert not (ROOT / "backend" / "data" / "fares.json").exists()
+    assert not hasattr(triage, "load_fares")
+
+
+def test_message_without_to_is_read_by_the_model_then_priced_by_the_chatbot(chat_api):
+    msg = "From changi airport  terminal 1 tuas checkpoint  how much for alphard"
+    assert triage.route_from_text(msg) is None
+    fare = triage.live_fare_quote(
+        msg, route_reader=lambda m: ("changi airport terminal 1", ["tuas checkpoint"]))
+    assert fare["live"] and chat_api["body"]["origin"] == "changi airport terminal 1"
+    assert chat_api["body"]["destinations"] == ["tuas checkpoint"]
+
+
+def test_model_cannot_add_a_place(monkeypatch):
+    class Settings:
+        model, api_key, chat_completions_url = "m", "k", "http://model.test/v1/chat/completions"
+
+    import fanout
+    monkeypatch.setattr(fanout, "llm_settings", lambda: Settings())
+
+    class Reply:
+        def __init__(self, text):
+            self.text = text
+
+        def __enter__(self):
+            import io
+            return io.BytesIO(json.dumps({"choices": [{"message": {"content": self.text}}]}).encode())
+
+        def __exit__(self, *a):
+            return False
+
+    import urllib.request
+    msg = "From changi airport terminal 1 tuas checkpoint how much"
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: Reply(
+        '{"origin": "changi airport terminal 1", "destinations": ["tuas checkpoint"]}'))
+    assert triage.route_by_model(msg) == ("changi airport terminal 1", ["tuas checkpoint"])
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: Reply(
+        '{"origin": "changi airport terminal 1", "destinations": ["Johor Bahru"]}'))
+    assert triage.route_by_model(msg) is None
 
 
 def test_live_reply_checks():
