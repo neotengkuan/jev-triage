@@ -132,6 +132,13 @@ switch; staff type the customer's real message. If the booking app does not answ
 error rather than reporting "no booking found". The made-up rows the tests need live in `tests/data/`.
 Tests: `tests/test_live_bookings.py`, `tests/test_live_quote.py` (local HTTP servers stand in).
 
+## Drafts for the booking app (since 6 Dec 2026)
+
+`POST /api/internal/draft` (`X-Crew-Token: CREW_LOOKUP_TOKEN`, not in the OpenAPI spec) runs the same
+triage crew on one message and returns the final record (`outcome`, `reply`, `intent`, `urgent`, `reason`).
+The booking app calls it over the private network (`http://crew:8000`) for messages customers send from
+their booking page; it waits its turn behind a page run. Tests: `tests/test_internal_draft.py`.
+
 ## AWS deployment (since 1 Dec 2026)
 
 Runs as the `crew` box on the booking app's Lightsail server at `https://crew.nanyanglimousine.com`, behind a

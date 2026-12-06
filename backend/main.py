@@ -27,7 +27,9 @@ import time
 from pathlib import Path
 from typing import Any, AsyncIterator, Literal
 
-from fastapi import FastAPI, HTTPException
+import hmac
+
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -937,6 +939,47 @@ def triage_run(req: TriageRunRequest) -> StreamingResponse:
 def _triage_live_configured() -> bool:
     return bool(os.environ.get("TRIAGE_LIVE_URL", "").strip()
                 and os.environ.get("CREW_LOOKUP_TOKEN", "").strip())
+
+
+class DraftRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=2000)
+
+
+@app.post("/api/internal/draft", include_in_schema=False)
+async def internal_draft(req: DraftRequest, x_crew_token: str | None = Header(default=None)):
+    """For the booking app only (6 Dec 2026): a customer message from their booking page,
+    triaged and drafted by the full crew, answered as one JSON object.
+
+    Reached over the servers' private network, never through the staff login; the shared
+    CREW_LOOKUP_TOKEN is the lock. One run at a time, like the page: it waits its turn."""
+    global _triage_busy
+    expected = os.environ.get("CREW_LOOKUP_TOKEN", "").strip()
+    if not expected or not x_crew_token or not hmac.compare_digest(x_crew_token, expected):
+        raise HTTPException(status_code=403, detail="not allowed")
+    for _ in range(120):
+        if not _triage_busy:
+            break
+        await asyncio.sleep(1)
+    else:
+        raise HTTPException(status_code=409, detail="the crew is busy")
+    _triage_busy = True
+    final: dict = {}
+    error = None
+    async for frame in _triage_stream(req.message.strip(), "live"):
+        try:
+            item = json.loads(frame[len("data: "):].strip()) if frame.startswith("data: ") else None
+        except ValueError:
+            item = None
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "record" and "outcome" in item:
+            final = item
+        elif item.get("type") == "error":
+            error = item.get("message")
+    if not final:
+        return {"outcome": "staff decides", "reply": None, "intent": None, "urgent": False,
+                "reason": error or "the crew gave no answer"}
+    return {key: final.get(key) for key in ("outcome", "reply", "intent", "urgent", "reason", "confidence")}
 
 
 async def _triage_stream(message: str, source: str = "live") -> AsyncIterator[str]:
