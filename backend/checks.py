@@ -415,6 +415,7 @@ def check_fare_reply(
     quoted: list[Decimal],
     confirmed_lines: bool,
     offered_quote: bool,
+    live_total: Decimal | None = None,
 ) -> list[Check]:
     """The fare rules, given what the table could and could not price.
 
@@ -440,18 +441,30 @@ def check_fare_reply(
         )
     )
 
-    if quoted:
-        from_price = bool(
-            re.search(r"\bfrom\s+(?:S\$|\$|SGD)\s?\d", reply, re.IGNORECASE)
-        )
+    if quoted and live_total is not None:
+        # A live quote (price list + road distance) is the actual estimate: state its total.
+        said = live_total in stated
         checks.append(
             Check(
-                key="from_price",
-                label="quotes it as a “from” price" if from_price else "not quoted as “from”",
-                ok=from_price,
-                detail="the table price is a starting price: say “from S$…”",
+                key="live_total",
+                label="states the quoted total" if said else "does not state the quoted total",
+                ok=said,
+                detail="the live quote's total must appear in the reply",
             )
         )
+    if quoted:
+        if live_total is None:
+            from_price = bool(
+                re.search(r"\bfrom\s+(?:S\$|\$|SGD)\s?\d", reply, re.IGNORECASE)
+            )
+            checks.append(
+                Check(
+                    key="from_price",
+                    label="quotes it as a “from” price" if from_price else "not quoted as “from”",
+                    ok=from_price,
+                    detail="the table price is a starting price: say “from S$…”",
+                )
+            )
         final = bool(CONFIRMED_ON_BOOKING.search(reply))
         checks.append(
             Check(

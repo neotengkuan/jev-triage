@@ -89,6 +89,11 @@ stdin, same as `crew.py`), with pure logic split out so it is testable:
   customer already gave is visible and harmless, missing one is not. Watch the
   place patterns — inside an `re.IGNORECASE` regex a bare `[A-Z]` matches any
   letter, which once read "to book a car" as a drop-off; `(?-i:...)` guards it.
+- **Fares are live first (6 Dec 2026).** `fare_for()` sends the message's "from X to Y" and car to the
+  chatbot's own `POST {CHAT_API_URL}/quote` (header `x-api-key: CHAT_API_KEY`, both already in the booking
+  app's `app.env`): knowledge.json prices plus Google road distance. The reply must state that total exactly
+  (`live_total` check) and may state only amounts in the breakdown. With no route, no settings or no answer,
+  the made-up `data/fares.json` below is the fallback.
 - **Only `booking` and `fare_question` skip the lookup.** `fare_question` quotes from
   `data/fares.json` and nowhere else: a "from S$…" price plus "the final fare is
   confirmed on booking", or — if the route or car is not in the table — "our staff

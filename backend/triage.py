@@ -568,6 +568,96 @@ def fare_quote(message: str, table: dict) -> dict:
     return quote
 
 
+# --------------------------------------------------------------------------
+# Live quote (6 Dec 2026): the chatbot's own price engine — knowledge.json prices and
+# Google road distance — through its POST /quote (CHAT_API_URL + CHAT_API_KEY, already in
+# the booking app's app.env). The made-up table above is only the fallback.
+# --------------------------------------------------------------------------
+
+QUOTE_URL_ENV = "CHAT_API_URL"
+QUOTE_KEY_ENV = "CHAT_API_KEY"
+
+# The chatbot's own "from X to Y" pattern (app/main.py ROUTE_EN / ROUTE_ZH).
+_ROUTE_EN = re.compile(r"\bfrom\s+(.+?)\s+to\s+(.+?)(?:[?.!]|$)", re.IGNORECASE)
+_ROUTE_ZH = re.compile(r"从(.+?)到(.+?)(?:[？?。！!]|多少|价格|$)")
+# Words after the destination that are not part of the place.
+_ROUTE_TAIL = re.compile(
+    r",|，|\s+(?:tomorrow|today|tonight|on|at|for|with|in\s+an?|by|using|this|next|around|about)\b"
+    r"|\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)\b|明天|今天|后天|早上|上午|中午|下午|晚上|凌晨|\d+\s*[位人]",
+    re.IGNORECASE)
+_ORIGIN_TAIL = re.compile(r"\s+(?:in\s+an?|by|using)\s+.*$", re.IGNORECASE)
+
+
+def route_from_text(message: str) -> tuple[str, list[str]] | None:
+    m = _ROUTE_EN.search(message or "") or _ROUTE_ZH.search(message or "")
+    if not m:
+        return None
+    origin = _ORIGIN_TAIL.sub("", m.group(1)).strip()
+    rest = _ROUTE_TAIL.split(m.group(2), maxsplit=1)[0]
+    stops = [x.strip() for x in re.split(r"\s+(?:then|and then)\s+|然后|再到", rest) if x.strip()]
+    return (origin, stops) if origin and stops else None
+
+
+def quote_configured() -> bool:
+    return bool(os.environ.get(QUOTE_URL_ENV, "").strip() and os.environ.get(QUOTE_KEY_ENV, "").strip())
+
+
+def live_fare_quote(message: str, timeout: float = 25.0) -> dict | None:
+    """The chatbot's real quote for this message, or None (not configured, no route, no answer)."""
+    route = route_from_text(message)
+    if route is None or not quote_configured():
+        return None
+    import urllib.request
+
+    car = fare_car(message)
+    vehicle = "mercedes_v_series" if car == "Mercedes V-Class" else "toyota_alphard_vellfire"
+    body = json.dumps({"origin": route[0], "destinations": route[1], "vehicle": vehicle}).encode()
+    url = os.environ[QUOTE_URL_ENV].strip().rstrip("/") + "/quote"
+    request = urllib.request.Request(url, data=body, method="POST", headers={
+        "Content-Type": "application/json", "x-api-key": os.environ[QUOTE_KEY_ENV].strip()})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 - fixed URL
+            data = json.load(response)
+    except Exception:  # noqa: BLE001 - no live quote: fall back to the table / staff quote
+        return None
+    if not isinstance(data, dict) or data.get("total_sgd") is None:
+        return None
+    return {
+        "route": " → ".join([route[0], *route[1]]),
+        "car": "Mercedes V-Class" if car == "Mercedes V-Class" else "Toyota Alphard / Vellfire",
+        "amount": f"{Decimal(str(data['total_sgd'])):.2f}",
+        "label": " → ".join([route[0], *route[1]]),
+        "basis": "per trip",
+        "live": True,
+        "service": data.get("service"),
+        "km": round(sum(float(k) for k in (data.get("legs_km") or [])), 1),
+        "lines": [{"item": str(x.get("item")), "sgd": f"{Decimal(str(x.get('sgd'))):.2f}"}
+                  for x in (data.get("lines") or []) if isinstance(x, dict)],
+    }
+
+
+def live_fare_facts(quote: dict) -> str:
+    service = (quote.get("service") or "").replace("_", " ")
+    rows = "\n".join(f"- {x['item']}: S${x['sgd']}" for x in quote["lines"])
+    return (
+        f"Live quote from Nanyang Limousine's price list and Google road distance: "
+        f"{quote['route']}, about {quote['km']:g} km, {quote['car']}"
+        f"{', ' + service if service else ''}.\n{rows}\nTotal: S${quote['amount']} per trip.\n"
+        "Extras are added only if they apply: midnight surcharge (11 pm to 7 am), Meet & Greet, "
+        "child seats, extra luggage. The final fare is confirmed on booking."
+    )
+
+
+def fare_for(message: str) -> tuple[dict, str]:
+    """The fare and the clerk's facts: the live quote when possible, else the table."""
+    live = live_fare_quote(message)
+    if live is not None:
+        return live, live_fare_facts(live)
+    table = load_fares()
+    quote = fare_quote(message, table)
+    return quote, fare_facts(quote, table)
+
+
 def fare_facts(quote: dict, table: dict) -> str:
     """The clerk's answer for a fare question: the table row, or that it has none."""
     currency = table.get("currency", "SGD")
@@ -741,7 +831,7 @@ def analyse(
     if plan is not None:
         facts = plan_facts(plan)
     elif intent == "fare_question" and fare is not None:
-        facts = fare_facts(fare, load_fares())
+        facts = live_fare_facts(fare) if fare.get("live") else fare_facts(fare, load_fares())
     elif booking is None:
         facts = NO_BOOKING
     elif verified:
@@ -924,6 +1014,16 @@ def _intent_rules(intent: str, result: dict) -> str:
 
     if intent == "fare_question":
         fare = result.get("fare") or {}
+        if fare.get("live"):
+            return (
+                "Rules for a fare question:\n"
+                "- Quote the live quote above: give the total exactly as written "
+                f"(S${fare['amount']}), and you may list its breakdown lines. Do not "
+                "change, round or add any amount.\n"
+                "- Mention that extras such as the midnight surcharge or Meet & Greet are added only if they apply, "
+                "without stating their amounts unless they are in the breakdown.\n"
+                "- Say the final fare is confirmed on booking.\n"
+            )
         if fare.get("amount") is not None:
             return (
                 "Rules for a fare question:\n"
@@ -1357,11 +1457,12 @@ def main() -> int:
                      }})
 
     elif intent == "fare_question":
-        fare = fare_quote(message, load_fares())
-        trace("fare", route=fare["route"], car=fare["car"], amount=fare["amount"])
+        fare, fare_text = fare_for(message)
+        trace("fare", route=fare["route"], car=fare["car"], amount=fare["amount"],
+              source="live quote" if fare.get("live") else "fare table")
         emit_record({"phase": "clerk", "intent": intent,
                      "confidence": round(confidence, 3),
-                     "facts": fare_facts(fare, load_fares()),
+                     "facts": fare_text,
                      "fare": fare})
 
     elif intent == "driver_status" and flight_numbers(message):
@@ -1435,10 +1536,14 @@ def main() -> int:
             quoted = (
                 [Decimal(fare["amount"])] if fare.get("amount") is not None else []
             )
+            if fare.get("live"):
+                # Any amount in the live breakdown may be stated; the total must be.
+                quoted += [p for p in checks.prices_in(facts) if p not in quoted]
             code_checks += checks.check_fare_reply(
                 draft, quoted,
                 confirmed_lines=bool(quoted),
                 offered_quote=not quoted,
+                live_total=Decimal(fare["amount"]) if fare.get("live") else None,
             )
         if pickup_ahead is True:
             code_checks += checks.check_no_missed_pickup(draft)
